@@ -134,9 +134,10 @@ fn check_database(config: &Config) {
 
 fn check_token(config: &Config) {
     match &config.token {
-        None => {
-            info("Token", "Not configured (local-only mode)");
-        }
+        None => match &config.oidc_error {
+            Some(reason) => fail("Token", reason),
+            None => info("Token", "Not configured (local-only mode)"),
+        },
         Some(token) => {
             let masked = crate::config::mask_token(token);
 

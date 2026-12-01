@@ -264,7 +264,10 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
         }
     }
 
-    if config.token.is_none() {
+    // The wrapped command's exit code stands either way: a missing upload never fails the run.
+    if let Some(reason) = &config.oidc_error {
+        eprintln!("\n[gaffer] Error: results were not uploaded. {reason}");
+    } else if config.token.is_none() {
         eprintln!(
             "\n[gaffer] Results were not uploaded: no project token. \
              Set GAFFER_PROJECT_TOKEN or pass --token <gfr_…>."

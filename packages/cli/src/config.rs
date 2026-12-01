@@ -78,6 +78,10 @@ pub struct Config {
     pub project_root: PathBuf,
     pub report_patterns: Vec<String>,
     pub sources: ConfigSources,
+    /// Why the GitHub Actions OIDC exchange failed, when it was tried (no
+    /// token configured) and refused. Commands print it in place of their
+    /// generic "no token" message.
+    pub oidc_error: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -199,19 +203,15 @@ impl Config {
             || local_config.as_ref().and_then(|c| c.project.as_ref().and_then(|p| p.token.clone())),
             || global.as_ref().and_then(|c| c.project.as_ref().and_then(|p| p.token.clone())),
         );
+        let mut oidc_error = None;
         let (token, token_source) = if token.is_none() {
             match oidc::try_exchange(api_url.as_deref()) {
                 Some(Ok(exchanged)) => {
-                    oidc::print_auth_success(&exchanged);
-                    (Some(exchanged.access_token), ConfigSource::Oidc)
+                    oidc::print_auth_success();
+                    (Some(exchanged), ConfigSource::Oidc)
                 }
                 Some(Err(e)) => {
-                    eprintln!(
-                        "[gaffer] Warning: GitHub Actions OIDC token exchange failed: {}. \
-                         Pass --token, set GAFFER_PROJECT_TOKEN, or check that this job was granted \
-                         `permissions: id-token: write`.",
-                        e
-                    );
+                    oidc_error = Some(e.user_message());
                     (token, token_source)
                 }
                 None => (token, token_source),
@@ -251,6 +251,7 @@ impl Config {
                 global_config_path: global_path,
                 checked_paths,
             },
+            oidc_error,
         }
     }
 }
@@ -387,6 +388,18 @@ fn load_global_config() -> Option<TomlConfig> {
             None
         }
     }
+}
+
+/// `(token, api_url)` saved by `gaffer init` (local config) or `gaffer login`
+/// (global config), local first, as in `Config::resolve`. `gaffer upload`
+/// resolves its flags, env and OIDC itself and only needs these layers.
+pub fn saved_credentials(start_dir: &Path) -> (Option<String>, Option<String>) {
+    let local = find_local_config(start_dir).0.and_then(|(c, _)| c.project);
+    let global = load_global_config().and_then(|c| c.project);
+    let pick = |field: fn(&TomlProject) -> Option<String>| {
+        local.as_ref().and_then(field).or_else(|| global.as_ref().and_then(field))
+    };
+    (pick(|p| p.token.clone()), pick(|p| p.api_url.clone()))
 }
 
 /// Escape a string for use as a TOML basic string value.
@@ -795,6 +808,36 @@ mod tests {
     }
 
     #[test]
+    fn resolve_keeps_a_refused_oidc_exchange_for_the_command_to_report() {
+        let _lock = ENV_MUTEX.lock().unwrap();
+        for var in TOKEN_ENV_VARS {
+            std::env::remove_var(var);
+        }
+        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        let empty_dir = TempDir::new().unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", empty_dir.path());
+        let base = crate::http_mock::mock_sequence(vec![
+            ("HTTP/1.1 200 OK", r#"{"value":"fake.jwt"}"#.to_string()),
+            ("HTTP/1.1 400 Bad Request", r#"{"error":"invalid_target","error_description":"No Gaffer project is linked to acme/widgets."}"#.to_string()),
+        ]);
+        std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_URL", format!("{base}/token"));
+        std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-bearer");
+
+        let tmp = TempDir::new().unwrap();
+        let config = Config::resolve(None, Some(&base), &[], tmp.path(), None);
+
+        std::env::remove_var("ACTIONS_ID_TOKEN_REQUEST_URL");
+        std::env::remove_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
+        match original_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+
+        assert!(config.token.is_none());
+        assert_eq!(config.oidc_error.as_deref(), Some("No Gaffer project is linked to acme/widgets."));
+    }
+
+    #[test]
     fn resolve_project_root_is_cwd_when_no_local() {
         let _lock = ENV_MUTEX.lock().unwrap();
         let tmp = TempDir::new().unwrap();
@@ -918,6 +961,71 @@ mod tests {
         assert!(content.contains("api_url = \"https://api\""));
         assert!(content.contains("[test]"));
         assert!(content.contains("**/*.xml"));
+    }
+
+    /// `gaffer upload`'s saved layers: a local token wins over the global one,
+    /// and the global one fills in when the local config has no token.
+    #[test]
+    fn saved_credentials_prefers_local_then_global() {
+        let _lock = ENV_MUTEX.lock().unwrap();
+        for var in TOKEN_ENV_VARS {
+            std::env::remove_var(var);
+        }
+        let global = TempDir::new().unwrap();
+        let with_token = TempDir::new().unwrap();
+        let without_token = TempDir::new().unwrap();
+        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        std::env::set_var("XDG_CONFIG_HOME", global.path());
+        write_global_config(Some("global_token"), Some("https://global.example")).unwrap();
+        for (dir, body) in [
+            (&with_token, "[project]\ntoken = \"local_token\"\n"),
+            (&without_token, "[test]\nreport_patterns = [\"**/*.xml\"]\n"),
+        ] {
+            fs::create_dir_all(dir.path().join(".gaffer")).unwrap();
+            fs::write(dir.path().join(".gaffer/config.toml"), body).unwrap();
+        }
+
+        let local = saved_credentials(with_token.path());
+        let fallback = saved_credentials(without_token.path());
+
+        match original_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        assert_eq!(local, (Some("local_token".to_string()), Some("https://global.example".to_string())));
+        assert_eq!(fallback, (Some("global_token".to_string()), Some("https://global.example".to_string())));
+    }
+
+    /// `gaffer test` after `gaffer login`: the saved token resolves with no env
+    /// var set, and an env token still wins over it.
+    #[test]
+    fn resolve_uses_the_login_token_and_env_still_wins() {
+        let _lock = ENV_MUTEX.lock().unwrap();
+        let global = TempDir::new().unwrap();
+        let project = TempDir::new().unwrap();
+        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        std::env::set_var("XDG_CONFIG_HOME", global.path());
+        let clear = || {
+            for var in TOKEN_ENV_VARS.into_iter().chain(["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"]) {
+                std::env::remove_var(var);
+            }
+        };
+        clear();
+
+        write_global_config(Some("gfr_saved"), None).unwrap();
+        let saved = Config::resolve(None, None, &[], project.path(), None);
+        std::env::set_var("GAFFER_TOKEN", "env-token");
+        let env = Config::resolve(None, None, &[], project.path(), None);
+
+        clear();
+        match original_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        assert_eq!(saved.token.as_deref(), Some("gfr_saved"));
+        assert_eq!(saved.sources.token, ConfigSource::GlobalConfig);
+        assert_eq!(env.token.as_deref(), Some("env-token"));
+        assert_eq!(env.sources.token, ConfigSource::EnvVar);
     }
 
     #[test]

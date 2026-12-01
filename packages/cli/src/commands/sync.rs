@@ -23,6 +23,9 @@ pub fn run(config: &Config, retry_exhausted: bool, purge_exhausted: bool) -> Res
         return Ok(());
     }
 
+    if let Some(reason) = &config.oidc_error {
+        anyhow::bail!("{reason}");
+    }
     if config.token.is_none() {
         anyhow::bail!(
             "No token configured. Set GAFFER_PROJECT_TOKEN, add token to gaffer.toml, or on GitHub \

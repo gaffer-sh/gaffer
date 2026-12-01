@@ -292,6 +292,11 @@ pub fn authenticate(origin: &str, scope: &str) -> Result<DeviceCredential, Devic
     poll_for_credential(origin, &authorization.device_code, authorization.poll_config())
 }
 
+/// The project's page in the dashboard, on the origin the login talked to.
+fn dashboard_url(origin: &str, project_id: &str) -> String {
+    format!("{}/projects/{project_id}", origin.trim_end_matches('/'))
+}
+
 /// `gaffer login`: authenticate this machine and store the credential in the
 /// global config, so `gaffer test` works from any directory.
 pub fn run(api_url: Option<&str>, scope: &str) -> Result<()> {
@@ -316,6 +321,7 @@ pub fn run(api_url: Option<&str>, scope: &str) -> Result<()> {
     println!("  {} {}", "Authenticated:".green().bold(), global_path);
     if let Some(project_id) = &credential.project_id {
         println!("  {} {}", "Project:".bold(), project_id);
+        println!("  {} {}", "Dashboard:".bold(), dashboard_url(api_base, project_id));
     }
     println!(
         "  Run {} from any directory to capture and sync test results.",
@@ -341,6 +347,12 @@ mod tests {
             slow_down_increment: Duration::ZERO,
             deadline: Instant::now() + Duration::from_secs(30),
         }
+    }
+
+    #[test]
+    fn dashboard_url_uses_the_login_origin() {
+        assert_eq!(dashboard_url("https://app.gaffer.sh", "prj_1"), "https://app.gaffer.sh/projects/prj_1");
+        assert_eq!(dashboard_url("http://localhost:3000/", "prj_1"), "http://localhost:3000/projects/prj_1");
     }
 
     #[test]

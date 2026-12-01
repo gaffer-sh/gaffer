@@ -34,9 +34,13 @@ pub struct UploadArgs {
 /// * `2` — server error (5xx, 429, network).
 /// * `3` — unexpected (panic in a part task, JSON parse, runtime init).
 pub fn run(args: UploadArgs) -> i32 {
-    let api_url = args.api_url.or_else(|| std::env::var("GAFFER_API_URL").ok());
+    let (saved_token, saved_api_url) = crate::config::saved_credentials(Path::new("."));
+    let api_url = args
+        .api_url
+        .or_else(|| std::env::var("GAFFER_API_URL").ok())
+        .or(saved_api_url);
 
-    let token = match resolve_token(args.token, api_url.as_deref()) {
+    let token = match resolve_token(args.token, saved_token, api_url.as_deref()) {
         Ok(t) => t,
         Err(e) => {
             emit_error(&e);
@@ -94,31 +98,32 @@ pub fn run(args: UploadArgs) -> i32 {
 }
 
 /// Resolve the project token: `--token` flag, then the env var fallbacks,
-/// then, when neither is set and the runner has GitHub Actions OIDC
+/// then the token `gaffer login` / `gaffer init` saved, then, when none is set and the runner has GitHub Actions OIDC
 /// available (`permissions: id-token: write`), an automatic token exchange.
 /// `gaffer test` reaches the same OIDC fallback through `Config::resolve`
 /// (config.rs); both paths bottom out in `oidc::try_exchange`.
-fn resolve_token(flag: Option<String>, api_url: Option<&str>) -> Result<String, UploadError> {
+fn resolve_token(
+    flag: Option<String>,
+    saved: Option<String>,
+    api_url: Option<&str>,
+) -> Result<String, UploadError> {
     if let Some(t) = flag.filter(|s| !s.is_empty()) {
         return Ok(t);
     }
     if let Some(t) = crate::config::token_from_env() {
         return Ok(t);
     }
+    if let Some(t) = saved.filter(|s| !s.is_empty()) {
+        return Ok(t);
+    }
 
     if let Some(result) = oidc::try_exchange(api_url) {
         return match result {
-            Ok(exchanged) => {
-                oidc::print_auth_success(&exchanged);
-                Ok(exchanged.access_token)
+            Ok(token) => {
+                oidc::print_auth_success();
+                Ok(token)
             }
-            Err(e) => Err(UploadError::user(
-                "missing_token",
-                format!(
-                    "Project token not provided and the GitHub Actions OIDC exchange failed: {e}. \
-                     Grant `permissions: id-token: write` to this job, or pass --token / set GAFFER_PROJECT_TOKEN."
-                ),
-            )),
+            Err(e) => Err(UploadError::user("missing_token", e.user_message())),
         };
     }
 
@@ -363,7 +368,7 @@ mod tests {
         std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_URL", "http://example.invalid/token");
         std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-bearer");
 
-        let result = resolve_token(Some("flag-token".to_string()), None);
+        let result = resolve_token(Some("flag-token".to_string()), Some("saved-token".to_string()), None);
 
         clear_token_env();
         assert_eq!(result.unwrap(), "flag-token");
@@ -377,10 +382,31 @@ mod tests {
         std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_URL", "http://example.invalid/token");
         std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-bearer");
 
-        let result = resolve_token(None, None);
+        let result = resolve_token(None, Some("saved-token".to_string()), None);
 
         clear_token_env();
         assert_eq!(result.unwrap(), "env-token");
+    }
+
+    #[test]
+    fn resolve_token_uses_the_login_token_when_no_env_var_is_set() {
+        let _lock = ENV_MUTEX.lock().unwrap();
+        clear_token_env();
+        let global = tempfile::TempDir::new().unwrap();
+        let cwd = tempfile::TempDir::new().unwrap();
+        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        std::env::set_var("XDG_CONFIG_HOME", global.path());
+
+        crate::config::write_global_config(Some("gfr_saved"), Some("https://gaffer.example")).unwrap();
+        let (saved_token, saved_api_url) = crate::config::saved_credentials(cwd.path());
+        let result = resolve_token(None, saved_token, None);
+
+        match original_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        assert_eq!(result.unwrap(), "gfr_saved");
+        assert_eq!(saved_api_url.as_deref(), Some("https://gaffer.example"));
     }
 
     #[test]
@@ -388,9 +414,28 @@ mod tests {
         let _lock = ENV_MUTEX.lock().unwrap();
         clear_token_env();
 
-        let err = resolve_token(None, None).unwrap_err();
+        let err = resolve_token(None, None, None).unwrap_err();
 
         assert_eq!(err.kind(), "missing_token");
         assert!(err.to_string().contains("id-token: write"));
+    }
+
+    #[test]
+    fn resolve_token_refused_exchange_is_the_server_description() {
+        let _lock = ENV_MUTEX.lock().unwrap();
+        clear_token_env();
+        let description = "No Gaffer project is linked to acme/widgets. Sign up at https://app.gaffer.sh and connect this repository to a project, or set GAFFER_PROJECT_TOKEN.";
+        let base = crate::http_mock::mock_sequence(vec![
+            ("HTTP/1.1 200 OK", r#"{"value":"fake.jwt"}"#.to_string()),
+            ("HTTP/1.1 400 Bad Request", format!(r#"{{"error":"invalid_target","error_description":"{description}"}}"#)),
+        ]);
+        std::env::set_var(OIDC_VARS[0], format!("{base}/token"));
+        std::env::set_var(OIDC_VARS[1], "runner-bearer");
+
+        let err = resolve_token(None, None, Some(&base)).unwrap_err();
+
+        clear_token_env();
+        assert_eq!(err.kind(), "missing_token");
+        assert_eq!(err.to_string(), description);
     }
 }
