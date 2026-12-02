@@ -22,6 +22,9 @@ pub struct RunMetadata {
     pub ci_provider: Option<String>,
     /// Test framework identifier (e.g. "vitest", "playwright", "jest")
     pub framework: String,
+    /// Whether tracked files had uncommitted changes when the run started. None when unknown.
+    #[serde(default)]
+    pub dirty: Option<bool>,
 }
 
 /// String constants for test execution status values.

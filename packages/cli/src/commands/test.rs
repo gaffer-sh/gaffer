@@ -42,6 +42,7 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
     let branch = git::detect_branch();
     let commit = git::detect_commit();
     let ci_provider = git::detect_ci_provider();
+    let dirty = git::detect_dirty();
 
     // 2. Initialize gaffer-core
     let core = GafferCore::new(GafferConfig {
@@ -58,6 +59,7 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
             commit,
             ci_provider,
             framework: "cli".to_string(),
+            dirty,
         })
         .context("Failed to start run")?;
 

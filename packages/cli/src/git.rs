@@ -77,6 +77,18 @@ pub fn detect_commit() -> Option<String> {
         })
 }
 
+/// Whether tracked files have uncommitted changes. None when git can't tell (no repo).
+/// Untracked files are ignored: report and coverage output lands in the checkout on
+/// every run and would mark every run dirty.
+// shortcut: a new untracked source file between runs goes unseen; count untracked non-ignored files if that bites.
+pub fn detect_dirty() -> Option<bool> {
+    let output = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .output()
+        .ok()?;
+    output.status.success().then(|| !output.stdout.trim_ascii().is_empty())
+}
+
 /// Read author, committer and message for `sha` from the checkout at `dir`.
 /// `None` when there is no git, no checkout, or the commit isn't in it (a
 /// shallow clone): the upload then goes ahead without them.

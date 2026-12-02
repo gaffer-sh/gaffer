@@ -37,6 +37,9 @@ pub struct HistoricalTest {
     pub run_id: String,
     pub started_at: String,
     pub error_message: Option<String>,
+    /// The run's commit, only when its working tree was clean. `None` means the code
+    /// under test is not pinned to a commit, so the run cannot prove flakiness.
+    pub clean_commit: Option<String>,
 }
 
 /// A failed test from the current run, used by failure clustering.
@@ -51,6 +54,7 @@ const MIGRATION_001: &str = include_str!("migrations/001_init.sql");
 const MIGRATION_002: &str = include_str!("migrations/002_coverage_columns.sql");
 const MIGRATION_003: &str = include_str!("migrations/003_test_identity.sql");
 const MIGRATION_004: &str = include_str!("migrations/004_run_status_check.sql");
+const MIGRATION_005: &str = include_str!("migrations/005_run_dirty.sql");
 
 /// How long a connection waits on another `gaffer` process's write lock before
 /// returning SQLITE_BUSY (two `gaffer test` runs in one checkout).
@@ -131,6 +135,9 @@ impl Database {
         if version < 4 {
             self.rebuild_test_runs(MIGRATION_004)?;
         }
+        if version < 5 {
+            self.apply_additive_migration(MIGRATION_005)?;
+        }
 
         Ok(())
     }
@@ -178,8 +185,8 @@ impl Database {
         started_at: &str,
     ) -> Result<(), rusqlite::Error> {
         self.conn.execute(
-            "INSERT INTO test_runs (id, branch, commit_sha, ci_provider, framework, started_at, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO test_runs (id, branch, commit_sha, ci_provider, framework, started_at, status, dirty)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 run_id,
                 metadata.branch,
@@ -188,6 +195,7 @@ impl Database {
                 metadata.framework,
                 started_at,
                 RunStatus::Running.as_str(),
+                metadata.dirty,
             ],
         )?;
         Ok(())
@@ -333,7 +341,8 @@ impl Database {
         run_limit: u32,
     ) -> Result<Vec<HistoricalTest>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT te.name, te.status, te.duration_ms, COALESCE(te.file_path, ''), tr.id, tr.started_at, te.error_message
+            "SELECT te.name, te.status, te.duration_ms, COALESCE(te.file_path, ''), tr.id, tr.started_at, te.error_message,
+                    CASE WHEN tr.dirty = 0 THEN tr.commit_sha END
              FROM test_executions te
              JOIN test_runs tr ON te.run_id = tr.id
              WHERE tr.status = 'finished'
@@ -355,6 +364,7 @@ impl Database {
                 run_id: row.get(4)?,
                 started_at: row.get(5)?,
                 error_message: row.get(6)?,
+                clean_commit: row.get(7)?,
             })
         })?;
 
@@ -769,7 +779,9 @@ impl Database {
 
     /// Get the most recent finished run on a specific branch.
     /// Excludes `exclude_run_id` to handle same-branch comparison
-    /// where the current run would otherwise be its own baseline.
+    /// where the current run would otherwise be its own baseline. When that run was
+    /// clean, clean runs of the same commit are skipped too: they ran the same code,
+    /// so a different result there is flakiness, not a regression.
     pub fn get_latest_run_for_branch(
         &self,
         branch: &str,
@@ -780,6 +792,11 @@ impl Database {
              FROM test_runs
              WHERE status = 'finished' AND branch = ?1 AND id != ?2
                AND total IS NOT NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM test_runs cur
+                   WHERE cur.id = ?2 AND cur.dirty = 0 AND test_runs.dirty = 0
+                     AND cur.commit_sha = test_runs.commit_sha
+               )
              ORDER BY started_at DESC LIMIT 1",
             params![branch, exclude_run_id],
             |row| {
@@ -802,16 +819,16 @@ impl Database {
         }
     }
 
-    /// Get (name, status) pairs for a run — lightweight, for comparison only.
+    /// Get (file_path, name, status) for a run — lightweight, for comparison only.
     pub fn get_test_statuses_for_run(
         &self,
         run_id: &str,
-    ) -> Result<Vec<(String, String)>, rusqlite::Error> {
+    ) -> Result<Vec<(String, String, String)>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT name, status FROM test_executions WHERE run_id = ?1 ORDER BY id ASC",
+            "SELECT COALESCE(file_path, ''), name, status FROM test_executions WHERE run_id = ?1 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![run_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
         rows.collect()
     }
@@ -908,6 +925,7 @@ mod tests {
             commit: Some("abc123".to_string()),
             ci_provider: None,
             framework: "vitest".to_string(),
+            dirty: None,
         }
     }
 
@@ -1061,8 +1079,10 @@ mod tests {
 
         let db = Database::open(&path).unwrap();
 
-        // The rebuild's hardcoded column list must keep every v3 column.
-        assert_eq!(test_runs_columns(&db), v3_columns);
+        // The rebuild's hardcoded column list must keep every v3 column; 005 then adds `dirty`.
+        let mut expected = v3_columns;
+        expected.push("dirty".to_string());
+        assert_eq!(test_runs_columns(&db), expected);
 
         assert_eq!(get_run_row(&db, "done").0, "finished");
         assert_eq!(get_run_row(&db, "stuck").0, "running");
@@ -1073,7 +1093,7 @@ mod tests {
             .conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         // Foreign keys are back on, so deleting a run still cascades.
         db.conn.execute("DELETE FROM test_runs WHERE id = 'done'", []).unwrap();
         assert_eq!(db.get_test_count("done").unwrap(), 0);
@@ -1161,6 +1181,7 @@ mod tests {
             commit: Some("deadbeef".to_string()),
             ci_provider: Some("github-actions".to_string()),
             framework: "playwright".to_string(),
+            dirty: None,
         };
 
         db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z")
@@ -1181,6 +1202,7 @@ mod tests {
             commit: None,
             ci_provider: None,
             framework: "vitest".to_string(),
+            dirty: None,
         };
 
         db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z")
@@ -1632,6 +1654,7 @@ mod tests {
             commit: Some("abc123".to_string()),
             ci_provider: Some("github-actions".to_string()),
             framework: "vitest".to_string(),
+            dirty: None,
         };
         db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z")
             .unwrap();
@@ -1831,6 +1854,7 @@ mod tests {
             commit: Some("abc123".to_string()),
             ci_provider: None,
             framework: "vitest".to_string(),
+            dirty: None,
         };
         db.insert_run(run_id, &metadata, started_at).unwrap();
         let summary = RunSummary {
@@ -2100,6 +2124,7 @@ mod tests {
             commit: Some("abc123".to_string()),
             ci_provider: None,
             framework: "vitest".to_string(),
+            dirty: None,
         };
         db.insert_run(run_id, &metadata, started_at).unwrap();
         let summary = RunSummary {
@@ -2147,6 +2172,7 @@ mod tests {
             commit: None,
             ci_provider: None,
             framework: "vitest".to_string(),
+            dirty: None,
         };
         db.insert_run("run-1", &metadata, "2026-01-01T10:00:00Z").unwrap();
 
@@ -2178,7 +2204,7 @@ mod tests {
         let statuses = db.get_test_statuses_for_run("run-1").unwrap();
         assert_eq!(statuses.len(), 3);
 
-        let map: std::collections::HashMap<_, _> = statuses.into_iter().collect();
+        let map: std::collections::HashMap<_, _> = statuses.into_iter().map(|(_, name, s)| (name, s)).collect();
         assert_eq!(map["test_a"], "passed");
         assert_eq!(map["test_b"], "failed");
         assert_eq!(map["test_c"], "skipped");

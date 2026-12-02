@@ -334,6 +334,7 @@ mod tests {
             commit: None,
             ci_provider: None,
             framework: "vitest".to_string(),
+            dirty: None,
         };
         db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z").unwrap();
         db.insert_pending_upload("run-1", r#"{"runId":"run-1"}"#).unwrap();
@@ -422,6 +423,7 @@ mod tests {
             commit: Some("abc123".to_string()),
             ci_provider: Some("github-actions".to_string()),
             framework: "vitest".to_string(),
+            dirty: None,
         };
         db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z")
             .unwrap();
@@ -469,6 +471,7 @@ mod tests {
             commit: None,
             ci_provider: None,
             framework: "junit".to_string(),
+            dirty: None,
         };
         db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z").unwrap();
         db.insert_test("run-1", &TestEvent {
@@ -503,6 +506,7 @@ mod tests {
             commit: None,
             ci_provider: None,
             framework: "vitest".to_string(),
+            dirty: None,
         };
         db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z")
             .unwrap();
@@ -573,6 +577,7 @@ mod tests {
             commit: Some("abc123".to_string()),
             ci_provider: None,
             framework: "vitest".to_string(),
+            dirty: None,
         };
         db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z").unwrap();
         db.insert_test("run-1", &TestEvent {

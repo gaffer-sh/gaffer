@@ -1,9 +1,9 @@
-//! Flaky test detection — ported from the dashboard's TS implementation.
+//! Flaky test detection over local run history.
 //!
-//! Detects flaky tests by analyzing status transitions ("flips") across historical runs
-//! and the variance of failure messages. A test is flagged flaky if it alternates between
-//! pass and fail, *or* if it consistently fails but with different error patterns —
-//! the second case being a real flakiness signal that pure flip-rate analysis misses.
+//! A test is flaky when the same code gave different results: a pass and a fail, or
+//! failures with different error patterns, on one commit with a clean working tree.
+//! Runs with uncommitted changes (or no commit) never count, because the code differed
+//! between them: an agent breaking, fixing and re-breaking a test is not flakiness.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,11 +11,8 @@ use crate::db::HistoricalTest;
 use crate::intel::cluster::normalize_error_message;
 use crate::types::FlakyTestResult;
 
-/// Minimum number of executions required for reliable flaky detection.
+/// Minimum runs on one commit before differing error messages count as variance-flaky.
 const MIN_SAMPLE_SIZE: usize = 5;
-
-/// Minimum flip rate threshold — tests below this are not considered flaky on flip-rate alone.
-const FLIP_RATE_THRESHOLD: f64 = 0.1;
 
 /// Minimum distinct failure-message fingerprints to count as variance-flaky.
 /// A test that fails with 2+ different normalized errors is flagged even when flip_rate = 0.
@@ -25,97 +22,70 @@ const MIN_DISTINCT_FAILURE_PATTERNS: usize = 2;
 /// 5+ distinct error patterns saturates the variance component at 1.0.
 const PATTERN_VARIANCE_CAP: f64 = 5.0;
 
-/// Detect flaky tests from historical test results.
+/// Detect flaky tests from historical test results (ordered by started_at ASC).
 ///
 /// Algorithm:
-/// 1. Group test executions by test name
-/// 2. Track sequence of pass/fail (ignore skipped/todo)
-/// 3. Count "flips" (pass→fail or fail→pass transitions)
-/// 4. flip_rate = flips / (appearances - 1)
-/// 5. distinct_failure_patterns = unique normalized error messages among the failures
-/// 6. Flag the test as flaky when EITHER flip_rate >= FLIP_RATE_THRESHOLD OR
-///    distinct_failure_patterns >= MIN_DISTINCT_FAILURE_PATTERNS
-/// 7. Composite score = flip_rate * 0.4 + failure_rate * 0.4 + pattern_variance * 0.2
+/// 1. Keep pass/fail executions from clean runs that have a commit
+/// 2. Group by (file_path, name), then by commit
+/// 3. A "flip" is a status change between consecutive runs of the same commit;
+///    flip_rate = flips / same-commit comparisons
+/// 4. distinct_failure_patterns = the most unique normalized errors seen on one commit
+///    with at least MIN_SAMPLE_SIZE runs
+/// 5. Flag the test when it flipped at least once (a pass and a fail on the same code is
+///    proof) OR distinct_failure_patterns >= MIN_DISTINCT_FAILURE_PATTERNS
+/// 6. Composite score = flip_rate * 0.4 + failure_rate * 0.4 + pattern_variance * 0.2
 ///    where pattern_variance is 0 when distinct_patterns <= 1, otherwise
-///    `((distinct_patterns - 1) / (PATTERN_VARIANCE_CAP - 1)).min(1.0)` — so it
-///    contributes 0 for stable failures and saturates at PATTERN_VARIANCE_CAP
-///    distinct patterns.
+///    `((distinct_patterns - 1) / (PATTERN_VARIANCE_CAP - 1)).min(1.0)`.
 pub fn detect_flaky_tests(history: &[HistoricalTest]) -> Vec<FlakyTestResult> {
-    // Group by test name, preserving chronological order (input is ordered by started_at ASC)
-    let mut test_history: HashMap<&str, TestHistory> = HashMap::new();
+    let mut test_history: HashMap<(&str, &str), Vec<Execution>> = HashMap::new();
 
     for test in history {
         if !matches!(test.status.as_str(), "passed" | "failed") {
             continue;
         }
-
-        let entry = test_history.entry(&test.name).or_insert_with(|| TestHistory {
-            statuses: Vec::new(),
-            timestamps: Vec::new(),
-            errors: Vec::new(),
-            file_path: test.file_path.clone(),
-        });
-
-        entry.statuses.push(&test.status);
-        entry.timestamps.push(&test.started_at);
-        entry.errors.push(test.error_message.as_deref());
-        // Update file_path to most recent non-empty value
-        if !test.file_path.is_empty() {
-            entry.file_path = test.file_path.clone();
-        }
+        let Some(commit) = test.clean_commit.as_deref() else {
+            continue;
+        };
+        test_history
+            .entry((test.file_path.as_str(), test.name.as_str()))
+            .or_default()
+            .push(Execution {
+                commit,
+                status: &test.status,
+                started_at: &test.started_at,
+                error: test.error_message.as_deref(),
+            });
     }
 
     let mut flaky_tests = Vec::new();
 
-    for (name, hist) in &test_history {
-        if hist.statuses.len() < MIN_SAMPLE_SIZE {
-            continue;
-        }
-
-        // Count flips (status transitions), tracking when the last flip occurred
+    for ((file_path, name), runs) in &test_history {
+        // Flips only between consecutive runs of the same commit.
+        let mut last_status: HashMap<&str, &str> = HashMap::new();
+        let mut comparisons: u32 = 0;
         let mut flips: u32 = 0;
         let mut last_flip_timestamp: Option<&str> = None;
-        for (i, pair) in hist.statuses.windows(2).enumerate() {
-            if pair[0] != pair[1] {
-                flips += 1;
-                // The flip is detected at position i+1 (the second element of the window)
-                last_flip_timestamp = Some(hist.timestamps[i + 1]);
-            }
-        }
-
-        let total_runs = hist.statuses.len() as u32;
-        let flip_rate = flips as f64 / (total_runs - 1) as f64;
-
-        // Fingerprint failures by normalized error message. Empty/missing errors don't count
-        // toward the distinct-pattern set, so a test failing 5x with no error data won't be
-        // flagged as variance-flaky on bad data alone.
-        let mut failure_fingerprints: HashSet<String> = HashSet::new();
-        for (&status, &error) in hist.statuses.iter().zip(hist.errors.iter()) {
-            if status != "failed" {
-                continue;
-            }
-            if let Some(msg) = error {
-                let normalized = normalize_error_message(msg);
-                if !normalized.is_empty() {
-                    failure_fingerprints.insert(normalized);
+        for run in runs {
+            if let Some(prev) = last_status.insert(run.commit, run.status) {
+                comparisons += 1;
+                if prev != run.status {
+                    flips += 1;
+                    last_flip_timestamp = Some(run.started_at);
                 }
             }
         }
-        let distinct_patterns = failure_fingerprints.len();
+        let flip_rate = if comparisons > 0 { flips as f64 / comparisons as f64 } else { 0.0 };
 
-        let is_flip_flaky = flip_rate >= FLIP_RATE_THRESHOLD;
-        let is_variance_flaky = distinct_patterns >= MIN_DISTINCT_FAILURE_PATTERNS;
-        if !is_flip_flaky && !is_variance_flaky {
+        let distinct_patterns = max_distinct_failure_patterns(runs);
+
+        if flips == 0 && distinct_patterns < MIN_DISTINCT_FAILURE_PATTERNS {
             continue;
         }
 
-        // Compute failure rate for composite score
-        let failed_count = hist.statuses.iter().filter(|s| **s == "failed").count();
+        let total_runs = runs.len() as u32;
+        let failed_count = runs.iter().filter(|r| r.status == "failed").count();
         let failure_rate = failed_count as f64 / total_runs as f64;
 
-        // pattern_variance saturates at PATTERN_VARIANCE_CAP distinct patterns. A test with one
-        // (or zero) distinct error message contributes 0 to this term; a test with 5+ distinct
-        // patterns contributes the full 0.2 weight.
         let pattern_variance = if distinct_patterns <= 1 {
             0.0
         } else {
@@ -126,16 +96,14 @@ pub fn detect_flaky_tests(history: &[HistoricalTest]) -> Vec<FlakyTestResult> {
             (flip_rate * 0.4 + failure_rate * 0.4 + pattern_variance * 0.2).clamp(0.0, 1.0);
         let composite_score = (composite_score * 100.0).round() / 100.0;
 
-        let last_flipped_at = last_flip_timestamp.map(|s| s.to_string());
-
         flaky_tests.push(FlakyTestResult {
             test_name: name.to_string(),
-            file_path: hist.file_path.clone(),
+            file_path: file_path.to_string(),
             flip_rate,
             flip_count: flips,
             total_runs,
             composite_score,
-            last_flipped_at,
+            last_flipped_at: last_flip_timestamp.map(|s| s.to_string()),
         });
     }
 
@@ -145,13 +113,37 @@ pub fn detect_flaky_tests(history: &[HistoricalTest]) -> Vec<FlakyTestResult> {
     flaky_tests
 }
 
-struct TestHistory<'a> {
-    statuses: Vec<&'a str>,
-    /// Timestamps corresponding to each status entry, for tracking when flips occurred.
-    timestamps: Vec<&'a str>,
-    /// Error messages corresponding to each status entry (None for passes / missing data).
-    errors: Vec<Option<&'a str>>,
-    file_path: String,
+/// The most distinct normalized failure messages seen on any one commit that has at
+/// least MIN_SAMPLE_SIZE runs. Empty/missing errors don't count, so a test failing with
+/// no error data isn't flagged on bad data alone.
+fn max_distinct_failure_patterns(runs: &[Execution]) -> usize {
+    let mut by_commit: HashMap<&str, (usize, HashSet<String>)> = HashMap::new();
+    for run in runs {
+        let (count, patterns) = by_commit.entry(run.commit).or_default();
+        *count += 1;
+        if run.status != "failed" {
+            continue;
+        }
+        if let Some(msg) = run.error {
+            let normalized = normalize_error_message(msg);
+            if !normalized.is_empty() {
+                patterns.insert(normalized);
+            }
+        }
+    }
+    by_commit
+        .values()
+        .filter(|(count, _)| *count >= MIN_SAMPLE_SIZE)
+        .map(|(_, patterns)| patterns.len())
+        .max()
+        .unwrap_or(0)
+}
+
+struct Execution<'a> {
+    commit: &'a str,
+    status: &'a str,
+    started_at: &'a str,
+    error: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -167,7 +159,14 @@ mod tests {
             run_id: run_id.to_string(),
             started_at: started_at.to_string(),
             error_message: None,
+            clean_commit: Some("c1".to_string()),
         }
+    }
+
+    /// An execution on `commit`, or on a dirty tree when `commit` is None.
+    fn on_commit(mut t: HistoricalTest, commit: Option<&str>) -> HistoricalTest {
+        t.clean_commit = commit.map(str::to_string);
+        t
     }
 
     fn make_failed_test(name: &str, run_id: &str, started_at: &str, error: &str) -> HistoricalTest {
@@ -179,6 +178,7 @@ mod tests {
             run_id: run_id.to_string(),
             started_at: started_at.to_string(),
             error_message: Some(error.to_string()),
+            clean_commit: Some("c1".to_string()),
         }
     }
 
@@ -221,16 +221,57 @@ mod tests {
     }
 
     #[test]
-    fn requires_minimum_sample_size() {
-        // Only 3 runs — below minimum of 5
+    fn one_pass_and_one_fail_on_the_same_clean_commit_is_flaky() {
         let history = vec![
             make_test("test", "passed", "run-1", "2026-01-01T00:00:00Z"),
             make_test("test", "failed", "run-2", "2026-01-02T00:00:00Z"),
-            make_test("test", "passed", "run-3", "2026-01-03T00:00:00Z"),
         ];
 
         let result = detect_flaky_tests(&history);
-        assert!(result.is_empty());
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].flip_count, 1);
+    }
+
+    #[test]
+    fn flips_across_commits_are_not_flaky() {
+        // An agent breaks a test, fixes it, breaks it again: each run is different code.
+        let history: Vec<HistoricalTest> = (0..6)
+            .map(|i| {
+                let status = if i % 2 == 0 { "failed" } else { "passed" };
+                let t = make_test("test", status, &format!("run-{}", i), &format!("2026-01-{:02}T00:00:00Z", i + 1));
+                on_commit(t, Some(&format!("c{}", i)))
+            })
+            .collect();
+
+        assert!(detect_flaky_tests(&history).is_empty());
+    }
+
+    #[test]
+    fn dirty_runs_never_count() {
+        let history: Vec<HistoricalTest> = (0..6)
+            .map(|i| {
+                let status = if i % 2 == 0 { "failed" } else { "passed" };
+                on_commit(make_test("test", status, &format!("run-{}", i), &format!("2026-01-{:02}T00:00:00Z", i + 1)), None)
+            })
+            .collect();
+
+        assert!(detect_flaky_tests(&history).is_empty());
+    }
+
+    #[test]
+    fn same_name_in_different_files_is_tracked_separately() {
+        let mut history = Vec::new();
+        for (i, status) in ["passed", "failed"].iter().enumerate() {
+            let at = format!("2026-01-{:02}T00:00:00Z", i + 1);
+            history.push(make_test("renders", status, &format!("run-{}", i), &at));
+            let mut stable = make_test("renders", "failed", &format!("run-{}", i), &at);
+            stable.file_path = "src/other.ts".to_string();
+            history.push(stable);
+        }
+
+        let result = detect_flaky_tests(&history);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].file_path, "src/test.ts");
     }
 
     #[test]

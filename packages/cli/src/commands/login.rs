@@ -42,7 +42,7 @@ const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
 const SLOW_DOWN_INCREMENT: Duration = Duration::from_secs(5);
 
 /// Ceiling on the whole poll loop, used when the server sends no `expires_in`.
-const DEFAULT_LIFETIME: Duration = Duration::from_secs(300);
+const DEFAULT_LIFETIME: Duration = Duration::from_secs(900);
 
 /// Consecutive transport/5xx failures tolerated before giving up. The flow is
 /// long-lived and a single blip shouldn't cost the user their approval.
@@ -337,7 +337,7 @@ mod tests {
     use super::*;
     use crate::http_mock::{mock_once, mock_sequence};
 
-    const AUTH_BODY: &str = r#"{"device_code":"dev_abc","user_code":"WDJB4MJK","verification_uri":"https://app.gaffer.sh/cli/setup","verification_uri_complete":"https://app.gaffer.sh/cli/setup?code=WDJB4MJK","expires_in":300,"interval":5}"#;
+    const AUTH_BODY: &str = r#"{"device_code":"dev_abc","user_code":"WDJB4MJK","verification_uri":"https://app.gaffer.sh/cli/setup","verification_uri_complete":"https://app.gaffer.sh/cli/setup?code=WDJB4MJK","expires_in":900,"interval":5}"#;
     const GRANTED_BODY: &str = r#"{"access_token":"gfr_abc123","token_type":"Bearer","scope":"upload:prj_1","project_id":"prj_1","organization_id":"org_1"}"#;
 
     /// Poll immediately and forever, so tests exercise the loop without sleeping.
@@ -415,6 +415,15 @@ mod tests {
 
         let credential = poll_for_credential(&base, "dev_abc", config).expect("should grant");
         assert_eq!(credential.access_token, "gfr_abc123");
+    }
+
+    #[test]
+    fn poll_deadline_follows_the_server_expires_in() {
+        // 600 differs from DEFAULT_LIFETIME, so the fallback cannot pass this.
+        let body = AUTH_BODY.replace(r#""expires_in":900"#, r#""expires_in":600"#);
+        let auth: DeviceAuthorization = serde_json::from_str(&body).expect("parses");
+        let remaining = auth.poll_config().deadline - Instant::now();
+        assert!(remaining > Duration::from_secs(590) && remaining <= Duration::from_secs(600), "{remaining:?}");
     }
 
     #[test]
