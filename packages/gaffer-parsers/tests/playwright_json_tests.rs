@@ -71,13 +71,45 @@ fn test_playwright_multi_project_full_name() {
     let report = parse_via_registry(&json, "playwright-results.json");
 
     let test_cases = report["data"]["testCases"].as_array().unwrap();
-    // Top-level spec (no describe block) — file suite title is a path, gets skipped
-    assert_eq!(test_cases[0]["fullName"], "should display login form [chromium]");
-    assert_eq!(test_cases[1]["fullName"], "should display login form [firefox]");
+    // Top-level spec (no describe block) — file suite title is a path, gets skipped.
+    // The project goes in variant, never in fullName (GAF-794).
+    assert_eq!(test_cases[0]["fullName"], "should display login form");
+    assert_eq!(test_cases[0]["variant"], "chromium");
+    assert_eq!(test_cases[1]["fullName"], "should display login form");
+    assert_eq!(test_cases[1]["variant"], "firefox");
 
     // Nested in "Login Suite" describe block
-    assert_eq!(test_cases[2]["fullName"], "Login Suite > should login successfully [chromium]");
-    assert_eq!(test_cases[3]["fullName"], "Login Suite > should login successfully [firefox]");
+    assert_eq!(test_cases[2]["fullName"], "Login Suite > should login successfully");
+    assert_eq!(test_cases[3]["fullName"], "Login Suite > should login successfully");
+}
+
+/// (fullName, variant) pairs, sorted, from a real Playwright 1.57 JSON report.
+fn names_and_variants(fixture: &str) -> Vec<(String, String)> {
+    let report = parse_via_registry(&load_fixture(fixture), "results.json");
+    let mut pairs: Vec<(String, String)> = report["data"]["testCases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tc| (tc["fullName"].as_str().unwrap().to_string(), tc["variant"].as_str().unwrap().to_string()))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+#[test]
+fn test_adding_a_project_keeps_full_name_and_sets_variant() {
+    // Same spec run with one project, then with two (real Playwright output).
+    // The spec file sits at the test root, so its title has no `/` and stays in the path.
+    assert_eq!(names_and_variants("playwright-json-variant-one-project.json"), vec![
+        ("variant.spec.ts > Math > adds numbers".to_string(), "chromium".to_string()),
+        ("variant.spec.ts > top level check".to_string(), "chromium".to_string()),
+    ]);
+    assert_eq!(names_and_variants("playwright-json-variant-two-project.json"), vec![
+        ("variant.spec.ts > Math > adds numbers".to_string(), "chromium".to_string()),
+        ("variant.spec.ts > Math > adds numbers".to_string(), "webkit".to_string()),
+        ("variant.spec.ts > top level check".to_string(), "chromium".to_string()),
+        ("variant.spec.ts > top level check".to_string(), "webkit".to_string()),
+    ]);
 }
 
 #[test]

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use colored::Colorize;
 use gaffer_core::types::{
-    ClassificationResult, ComparisonResult, CoverageDelta, CoverageSummary,
+    ClassificationResult, ClassifiedFailure, ComparisonResult, CoverageDelta, CoverageSummary,
     DurationAnalysis, FailureClassification, FailureSearchResult, FlakyTestResult,
     HealthScore, RecentRun, RunReport, SyncResult, TestEvent, TestHistoryEntry, TestIntelligence,
     status,
@@ -338,10 +338,14 @@ pub fn print_failures_search(failures: &[FailureSearchResult]) {
         if let Some(err) = &f.error_message {
             eprintln!("    {}", truncate_ellipsis(err, 100).dimmed());
         }
+        let label = f.verdict.as_ref()
+            .map(|v| format!("  {} (source: {})", v.label, v.source))
+            .unwrap_or_default();
         eprintln!(
-            "    {} {:.1}ms",
+            "    {} {:.1}ms{}",
             branch.dimmed(),
             f.duration_ms,
+            label,
         );
         eprintln!();
     }
@@ -455,35 +459,49 @@ pub fn print_classification(classification: &ClassificationResult) {
     if !new.is_empty() {
         eprintln!("{}", format!("New failures: {}", new.len()).red().bold());
         for f in &new {
-            let file = f.file_path.as_deref().unwrap_or("-");
-            eprintln!("   {} > {}", file, f.name);
+            eprintln!("{}", classified_line(f));
         }
     }
 
     if !pre_existing.is_empty() {
         eprintln!("{}", format!("Pre-existing: {}", pre_existing.len()).dimmed());
         for f in &pre_existing {
-            let file = f.file_path.as_deref().unwrap_or("-");
-            eprintln!("   {} > {}", file, f.name);
+            eprintln!("{}", classified_line(f));
         }
     }
 
     if !flaky.is_empty() {
         eprintln!("{}", format!("Flaky: {}", flaky.len()).yellow());
         for f in &flaky {
-            let file = f.file_path.as_deref().unwrap_or("-");
-            let rate = f.flip_rate.map(|r| format!("  ({}% flip rate)", (r * 100.0).round() as u32)).unwrap_or_default();
-            eprintln!("   {} > {}{}", file, f.name, rate);
+            eprintln!("{}", classified_line(f));
         }
     }
 
     if !unknown.is_empty() {
         eprintln!("{}", format!("Unclassified: {}", unknown.len()).dimmed());
         for f in &unknown {
-            let file = f.file_path.as_deref().unwrap_or("-");
-            eprintln!("   {} > {}", file, f.name);
+            eprintln!("{}", classified_line(f));
         }
     }
+
+    if let Some(at) = classification.classified_failures.iter().find_map(|f| f.server_verdict.as_ref()?.computed_at.as_deref()) {
+        eprintln!("{}", format!("Server labels read at {}", at).dimmed());
+    }
+}
+
+/// `   <file> > <name>  (<detail>, source: <server|local>)`.
+fn classified_line(f: &ClassifiedFailure) -> String {
+    let verdict = f.verdict();
+    let mut details = Vec::new();
+    if let Some(rate) = f.flip_rate {
+        details.push(format!("{}% flip rate", (rate * 100.0).round() as u32));
+    }
+    if let Some(since) = &verdict.failing_since {
+        details.push(format!("failing on main since {}", since.commit_sha.chars().take(7).collect::<String>()));
+    }
+    details.push(format!("source: {}", verdict.source));
+    let file = f.file_path.as_deref().unwrap_or("-");
+    format!("   {} > {}  {}", file, f.name, format!("({})", details.join(", ")).dimmed())
 }
 
 /// Print per-failure error messages and stack traces. Unlike cluster/history

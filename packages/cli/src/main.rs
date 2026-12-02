@@ -110,6 +110,11 @@ enum Commands {
         #[arg(long, value_enum)]
         fail_on: Option<FailOn>,
 
+        /// This run's shard, such as `2/4`, sent with the upload. Defaults to
+        /// `GAFFER_SHARD`, then to the shard a Playwright JSON report records.
+        #[arg(long)]
+        shard: Option<String>,
+
         /// Derive the wrapped command from `affected-tests`. Use with
         /// `--files <changed-files>`. Collapses the canonical agentic
         /// loop into one invocation: gaffer runs the affected-tests
@@ -420,6 +425,7 @@ fn main() {
             show_errors,
             compare,
             fail_on,
+            shard,
             affected,
             files,
             no_graph,
@@ -488,7 +494,7 @@ fn main() {
                 command
             };
 
-            match commands::test::run(&config, &resolved_command, &reports, &format, show_errors, compare.as_deref(), fail_on.as_ref()) {
+            match commands::test::run(&config, &resolved_command, &reports, &format, show_errors, compare.as_deref(), fail_on.as_ref(), shard) {
                 Ok(exit_code) => process::exit(exit_code),
                 Err(e) => {
                     eprintln!("[gaffer] Error: {:#}", e);

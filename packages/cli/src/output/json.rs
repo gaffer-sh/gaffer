@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gaffer_core::types::{
     ClassificationResult, ComparisonResult, CoverageSummary, FailureClassification,
-    HealthScore, RunReport, SyncResult, TestEvent, TestIntelligence,
+    HealthScore, RunReport, SyncResult, TestEvent, TestIntelligence, Verdict,
 };
 use serde::Serialize;
 
@@ -43,6 +43,9 @@ pub struct ClassifiedFailureEntry {
     pub classification: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flip_rate: Option<f64>,
+    /// `label`, `source`, `failing_since`, `computed_at`: the server's label when it has one.
+    #[serde(flatten)]
+    pub verdict: Verdict,
 }
 
 #[derive(Serialize)]
@@ -98,6 +101,7 @@ pub fn print_json(
                     } else {
                         None
                     },
+                    verdict: f.verdict(),
                 })
                 .collect(),
         })
@@ -118,4 +122,43 @@ pub fn print_json(
     let json = serde_json::to_string(&output)?;
     println!("{}", json);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gaffer_core::types::FailingSince;
+
+    fn entry(verdict: Verdict) -> serde_json::Value {
+        serde_json::to_value(ClassifiedFailureEntry {
+            name: "adds".into(),
+            file: Some("src/math.test.ts".into()),
+            classification: "pre_existing".into(),
+            flip_rate: None,
+            verdict,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_server_label_adds_its_source_and_failing_since_beside_classification() {
+        let json = entry(Verdict {
+            label: "failing_on_main".into(),
+            source: "server".into(),
+            failing_since: Some(FailingSince { commit_sha: "def".into(), report_id: "rpt_0".into() }),
+            computed_at: Some("2026-12-02T17:00:00Z".into()),
+        });
+        assert_eq!(json["classification"], "pre_existing");
+        assert_eq!(json["label"], "failing_on_main");
+        assert_eq!(json["source"], "server");
+        assert_eq!(json["failing_since"]["commit_sha"], "def");
+        assert_eq!(json["computed_at"], "2026-12-02T17:00:00Z");
+    }
+
+    #[test]
+    fn a_local_label_omits_the_server_only_fields() {
+        let json = entry(Verdict { label: "pre_existing".into(), source: "local".into(), failing_since: None, computed_at: None });
+        assert_eq!(json["source"], "local");
+        assert!(json.get("failing_since").is_none() && json.get("computed_at").is_none());
+    }
 }

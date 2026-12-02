@@ -106,6 +106,11 @@ impl GafferCore {
     /// Finalize a test run. Persists the summary, computes intelligence analytics,
     /// runs cleanup on old data, and queues a cloud sync upload if a token is configured.
     pub fn end_run(&self, run_id: &str, summary: &RunSummary) -> Result<RunReport, GafferError> {
+        self.end_run_with_ci(run_id, summary, CiContext::default())
+    }
+
+    /// `end_run`, with the CI context the queued upload carries.
+    pub fn end_run_with_ci(&self, run_id: &str, summary: &RunSummary, ci: CiContext) -> Result<RunReport, GafferError> {
         let finished_at = chrono::Utc::now().to_rfc3339();
 
         let db = self.lock_db()?;
@@ -118,7 +123,7 @@ impl GafferCore {
 
         // Queue cloud sync if token is configured
         if self.config.token.is_some() {
-            match sync::build_ingest_payload(&db, run_id, summary) {
+            match sync::build_ingest_payload(&db, run_id, summary, ci) {
                 Ok(payload) => {
                     match serde_json::to_string(&payload) {
                         Ok(payload_json) => {
@@ -162,6 +167,7 @@ impl GafferCore {
                     failed: 0,
                     dashboard_urls: Vec::new(),
                     unmarked: 0,
+                    reports: Vec::new(),
                 });
             }
         };
@@ -513,6 +519,7 @@ impl GafferCore {
                     duration_ms: t.duration,
                     classification,
                     flip_rate: flip_rate.filter(|_| is_flaky),
+                    server_verdict: None,
                 }
             })
             .collect();
@@ -536,9 +543,54 @@ impl GafferCore {
                     duration_ms: t.duration,
                     classification: FailureClassification::Unknown,
                     flip_rate: None,
+                    server_verdict: None,
                 })
                 .collect(),
         }
+    }
+}
+
+impl GafferCore {
+    /// Swap in the server's labels for this run's failures, then store the label
+    /// each failure shows so `gaffer query failures` can return it. Waits on the
+    /// server only for a run that has failures and was synced with a report id;
+    /// on a timeout, an error or an older server, the local labels stand.
+    pub fn label_failures(&self, run_id: &str, sync_result: Option<&SyncResult>, classification: &mut ClassificationResult) {
+        if classification.classified_failures.is_empty() {
+            return;
+        }
+        let report = sync_result.and_then(|s| s.reports.iter().find(|r| r.run_id == run_id));
+        if let (Some(report), Some(token)) = (report, self.config.token.as_deref()) {
+            let verdicts = sync::fetch_server_verdicts(token, self.config.api_url.as_deref(), report, &sync::verdict_poll_delays());
+            apply_server_verdicts(classification, &verdicts);
+        }
+        let Ok(db) = self.lock_db() else { return };
+        for f in &classification.classified_failures {
+            if let Err(e) = db.set_failure_verdict(run_id, &f.name, f.file_path.as_deref(), &f.verdict()) {
+                eprintln!("[gaffer] Warning: failed to store failure label: {}", e);
+                return;
+            }
+        }
+    }
+}
+
+/// The server label replaces the local one (GAF-783). `classification` keeps its
+/// local value set, so `--fail-on new` and existing JSON readers work unchanged.
+fn apply_server_verdicts(classification: &mut ClassificationResult, verdicts: &sync::ServerVerdicts) {
+    for f in &mut classification.classified_failures {
+        let key = (f.file_path.clone().unwrap_or_default(), f.name.clone());
+        let Some(verdict) = verdicts.get(&key) else { continue };
+        let mapped = match verdict.label.as_str() {
+            "new" => FailureClassification::New,
+            "failing_on_main" => FailureClassification::PreExisting,
+            "flaky" => FailureClassification::Flaky,
+            _ => continue, // a label this CLI does not know: keep the local one
+        };
+        if mapped != FailureClassification::Flaky {
+            f.flip_rate = None;
+        }
+        f.classification = mapped;
+        f.server_verdict = Some(verdict.clone());
     }
 }
 
@@ -726,6 +778,27 @@ mod tests {
         };
         let core = GafferCore::new(config).unwrap();
         (core, dir)
+    }
+
+    #[test]
+    fn ci_context_is_queued_with_the_run_for_a_later_sync() {
+        let dir = TempDir::new().unwrap();
+        let project_root = dir.path().to_string_lossy().to_string();
+        let core = GafferCore::new(GafferConfig { token: Some("gfr_test".to_string()), api_url: None, project_root }).unwrap();
+        let run_id = core.start_run(default_metadata()).unwrap();
+        let summary = RunSummary { total: 0, passed: 0, failed: 0, skipped: 0, duration: 0.0 };
+        let ci = CiContext { pr_number: Some(7), ci_run_id: Some("123".to_string()), ci_run_attempt: None, shard: Some("1/2".to_string()) };
+        core.end_run_with_ci(&run_id, &summary, ci).unwrap();
+        drop(core);
+
+        // A `gaffer sync` in another process opens the database afresh; the environment is gone.
+        let db = Database::open(&dir.path().join(".gaffer/data.db")).unwrap();
+        let pending = db.get_pending_uploads(sync::MAX_ATTEMPTS).unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&pending[0].payload).unwrap();
+        assert_eq!(payload["prNumber"], 7);
+        assert_eq!(payload["ciRunId"], "123");
+        assert_eq!(payload["shard"], "1/2");
+        assert!(payload.get("ciRunAttempt").is_none());
     }
 
     #[test]
@@ -1540,6 +1613,111 @@ mod tests {
             .iter()
             .map(|f| (f.file_path.clone(), f.classification.clone()))
             .collect()
+    }
+
+    fn core_with_server(api_url: &str) -> (GafferCore, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let core = GafferCore::new(GafferConfig {
+            token: Some("gfr_test".to_string()),
+            api_url: Some(api_url.to_string()),
+            project_root: dir.path().to_string_lossy().to_string(),
+        })
+        .unwrap();
+        (core, dir)
+    }
+
+    fn synced(run_id: &str) -> SyncResult {
+        SyncResult {
+            synced: 1,
+            failed: 0,
+            dashboard_urls: Vec::new(),
+            unmarked: 0,
+            reports: vec![SyncedReport { run_id: run_id.into(), project_id: "prj_1".into(), report_id: "rpt_1".into() }],
+        }
+    }
+
+    const RUN_TESTS: &[(&str, &str, &str)] = &[
+        ("src/math.test.ts", "adds", status::FAILED),
+        ("e2e/login.spec.ts", "logs in [chromium]", status::FAILED),
+    ];
+
+    #[test]
+    fn label_failures_replaces_local_labels_with_the_servers_and_stores_them() {
+        let base = sync::mock_server(vec![
+            ("HTTP/1.1 404 Not Found", "{}".to_string()),
+            ("HTTP/1.1 200 OK", sync::details_body(true)),
+        ]);
+        let (core, _dir) = core_with_server(&base);
+        let (run_id, events) = classify_run(&core, "feat", "c1", false, RUN_TESTS);
+        let mut result = core.classify_failures(&run_id, Some("main"), &events);
+
+        core.label_failures(&run_id, Some(&synced(&run_id)), &mut result);
+
+        assert_eq!(labels(&result), vec![
+            (Some("src/math.test.ts".to_string()), FailureClassification::New),
+            (Some("e2e/login.spec.ts".to_string()), FailureClassification::PreExisting),
+        ]);
+        let main = result.classified_failures[1].verdict();
+        assert_eq!((main.label.as_str(), main.source.as_str()), ("failing_on_main", "server"));
+        assert_eq!(main.failing_since.unwrap().commit_sha, "def4567890");
+
+        let stored = core.query_failures("logs in", 10).unwrap();
+        let verdict = stored[0].verdict.as_ref().unwrap();
+        assert_eq!((verdict.label.as_str(), verdict.source.as_str()), ("failing_on_main", "server"));
+        let json = serde_json::to_value(&stored[0]).unwrap();
+        assert_eq!(json["label"], "failing_on_main");
+        assert_eq!(json["failing_since"]["report_id"], "rpt_0");
+    }
+
+    #[test]
+    fn label_failures_keeps_local_labels_without_a_server_report() {
+        // An older server names no report, so nothing is fetched.
+        let (core, _dir) = test_core();
+        let (run_id, events) = classify_run(&core, "feat", "c1", false, RUN_TESTS);
+        let mut result = core.classify_failures(&run_id, Some("main"), &events);
+        let old_server = SyncResult { reports: Vec::new(), ..synced(&run_id) };
+
+        core.label_failures(&run_id, Some(&old_server), &mut result);
+
+        let verdict = result.classified_failures[0].verdict();
+        assert_eq!((verdict.label.as_str(), verdict.source.as_str()), ("unknown", "local"));
+        assert!(result.classified_failures.iter().all(|f| f.server_verdict.is_none()));
+        let stored = core.query_failures("adds", 10).unwrap();
+        assert_eq!(stored[0].verdict.as_ref().unwrap().source, "local");
+    }
+
+    #[test]
+    fn label_failures_keeps_local_labels_when_the_server_label_is_null_or_missing() {
+        // GAF-803: with no default-branch run the server labels nothing, yet the run is ready.
+        let body = sync::details_body(false)
+            .replacen(r#","failureLabel":null"#, "", 1)
+            .replace(r#""verdictsReady":false"#, r#""verdictsReady":true"#);
+        let base = sync::mock_server(vec![("HTTP/1.1 200 OK", body)]);
+        let (core, _dir) = core_with_server(&base);
+        let (run_id, events) = classify_run(&core, "feat", "c1", false, RUN_TESTS);
+        let mut result = core.classify_failures(&run_id, Some("main"), &events);
+        let local = labels(&result);
+
+        core.label_failures(&run_id, Some(&synced(&run_id)), &mut result);
+
+        assert_eq!(labels(&result), local);
+        assert!(result.classified_failures.iter().all(|f| f.verdict().source == "local"));
+    }
+
+    #[test]
+    fn apply_server_verdicts_keeps_the_local_label_for_an_unknown_server_label() {
+        let (core, _dir) = test_core();
+        let (run_id, events) = classify_run(&core, "feat", "c1", false, RUN_TESTS);
+        let mut result = core.classify_failures(&run_id, Some("main"), &events);
+        let mut verdicts = sync::ServerVerdicts::new();
+        verdicts.insert(
+            ("src/math.test.ts".to_string(), "adds".to_string()),
+            Verdict { label: "quarantined".into(), source: "server".into(), failing_since: None, computed_at: None },
+        );
+
+        apply_server_verdicts(&mut result, &verdicts);
+
+        assert_eq!(result.classified_failures[0].verdict().source, "local");
     }
 
     #[test]

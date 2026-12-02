@@ -16,7 +16,9 @@
 use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
-use crate::types::{CoverageMetrics, FileCoverageEntry, SyncResult};
+use crate::types::{
+    CiContext, CoverageMetrics, FailingSince, FileCoverageEntry, SyncResult, SyncedReport, Verdict,
+};
 use crate::upload::dashboard_session_url;
 
 /// Failed sends before an upload is left for `gaffer doctor` to report.
@@ -35,6 +37,8 @@ pub struct IngestPayload {
     pub commit_sha: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ci_provider: Option<String>,
+    #[serde(flatten)]
+    pub ci: CiContext,
     pub started_at: String,
     pub finished_at: String,
     pub summary: IngestSummary,
@@ -86,11 +90,14 @@ pub struct IngestTest {
     pub flaky: Option<bool>,
 }
 
-/// Build an IngestPayload from a completed run's data in the database.
+/// Build an IngestPayload from a completed run's data in the database. `ci` is not
+/// stored on the run: it is captured by the `gaffer test` process and lives on in
+/// the serialized payload, which is what a later `gaffer sync` sends.
 pub fn build_ingest_payload(
     db: &Database,
     run_id: &str,
     summary: &crate::types::RunSummary,
+    ci: CiContext,
 ) -> Result<IngestPayload, String> {
     let (branch, commit_sha, ci_provider, framework, started_at, finished_at_opt) = db
         .get_run_metadata(run_id)
@@ -158,6 +165,7 @@ pub fn build_ingest_payload(
         branch,
         commit_sha,
         ci_provider,
+        ci,
         started_at,
         finished_at,
         summary: IngestSummary {
@@ -177,6 +185,9 @@ pub fn build_ingest_payload(
 struct IngestResponse {
     upload_session_id: String,
     project_id: Option<String>,
+    /// The report this upload creates (GAF-795). Absent on older servers.
+    #[serde(default)]
+    report_id: Option<String>,
 }
 
 /// The upload already succeeded by the time this runs, so a body that can't
@@ -185,6 +196,142 @@ fn dashboard_url_from_response(api_url: Option<&str>, body: &str) -> Option<Stri
     let response: IngestResponse = serde_json::from_str(body).ok()?;
     let project_id = response.project_id?;
     Some(dashboard_session_url(api_url, &project_id, &response.upload_session_id))
+}
+
+/// The report a synced run creates, when the server names it and its project.
+fn synced_report_from_response(run_id: &str, body: &str) -> Option<SyncedReport> {
+    let response: IngestResponse = serde_json::from_str(body).ok()?;
+    Some(SyncedReport {
+        run_id: run_id.to_string(),
+        project_id: response.project_id?,
+        report_id: response.report_id?,
+    })
+}
+
+/// How long `gaffer test` waits in all for the server's failure labels (GAF-783).
+const VERDICT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// The first wait between polls; each later wait doubles, up to `VERDICT_MAX_DELAY`.
+const VERDICT_FIRST_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+const VERDICT_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// The waits between polls for the server's labels: 0.5, 1, 2, 4, 4, 4 and 4
+/// seconds, stopping before the total passes `VERDICT_WAIT`. That is 8 requests,
+/// the last 19.5 s after the first.
+pub fn verdict_poll_delays() -> Vec<std::time::Duration> {
+    let mut delays = Vec::new();
+    let mut next = VERDICT_FIRST_DELAY;
+    let mut total = std::time::Duration::ZERO;
+    while total + next <= VERDICT_WAIT {
+        delays.push(next);
+        total += next;
+        next = (next * 2).min(VERDICT_MAX_DELAY);
+    }
+    delays
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunDetails {
+    tests: Vec<RunDetailsTest>,
+    #[serde(default)]
+    verdicts_ready: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RunDetailsTest {
+    name: String,
+    file_path: Option<String>,
+    #[serde(default)]
+    failure_label: Option<String>,
+    #[serde(default)]
+    failing_since: Option<ServerFailingSince>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerFailingSince {
+    commit_sha: String,
+    report_id: String,
+}
+
+/// Server labels keyed by `(file_path or "", name)`: the name and path the CLI sent.
+pub type ServerVerdicts = std::collections::HashMap<(String, String), Verdict>;
+
+fn verdicts_from_details(tests: Vec<RunDetailsTest>, computed_at: &str) -> ServerVerdicts {
+    tests
+        .into_iter()
+        .filter_map(|t| {
+            let label = t.failure_label?;
+            let verdict = Verdict {
+                label,
+                source: "server".to_string(),
+                failing_since: t.failing_since.map(|f| FailingSince { commit_sha: f.commit_sha, report_id: f.report_id }),
+                computed_at: Some(computed_at.to_string()),
+            };
+            Some(((t.file_path.unwrap_or_default(), t.name), verdict))
+        })
+        .collect()
+}
+
+/// Read the failure labels the server wrote for a synced run, polling once
+/// more after each of `delays` (`verdict_poll_delays()` outside tests).
+///
+/// The run is created by a queue consumer a few seconds after ingest, so a 404
+/// means "not yet". Any other error, or the delays running out, returns what was
+/// read so far (often nothing): the caller keeps its local labels for the rest.
+pub fn fetch_server_verdicts(
+    token: &str,
+    api_url: Option<&str>,
+    report: &SyncedReport,
+    delays: &[std::time::Duration],
+) -> ServerVerdicts {
+    let base_url = api_url.unwrap_or(DEFAULT_API_URL).trim_end_matches('/');
+    // shortcut: one page of 500 failed tests; page through `pagination.hasMore` if a run ever has more.
+    let url = format!(
+        "{}/api/v1/user/projects/{}/test-runs/{}/details?status=failed&limit=500",
+        base_url, report.project_id, report.report_id
+    );
+    // Slow requests count against the same budget as the waits.
+    let deadline = std::time::Instant::now() + VERDICT_WAIT;
+    let mut delays = delays.iter();
+    let mut verdicts = ServerVerdicts::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return verdicts;
+        }
+        let config = ureq::config::Config::builder()
+            .timeout_global(Some(remaining))
+            .http_status_as_error(false)
+            .build();
+        let response = ureq::Agent::new_with_config(config)
+            .get(&url)
+            .header("X-API-Key", token)
+            .call();
+        match response {
+            Ok(response) if response.status() == 200 => {
+                let body = response.into_body().read_to_string().unwrap_or_default();
+                let Ok(details) = serde_json::from_str::<RunDetails>(&body) else {
+                    return verdicts;
+                };
+                let computed_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                verdicts = verdicts_from_details(details.tests, &computed_at);
+                if details.verdicts_ready {
+                    return verdicts;
+                }
+            }
+            Ok(response) if response.status() == 404 => {}
+            _ => return verdicts,
+        }
+        let Some(&delay) = delays.next() else {
+            return verdicts;
+        };
+        if delay >= deadline.saturating_duration_since(std::time::Instant::now()) {
+            return verdicts;
+        }
+        std::thread::sleep(delay);
+    }
 }
 
 /// Attempt to sync all pending uploads to the Gaffer dashboard.
@@ -201,6 +348,7 @@ pub fn try_sync(db: &Database, token: &str, api_url: Option<&str>) -> SyncResult
                 failed: 1,
                 dashboard_urls: Vec::new(),
                 unmarked: 0,
+                reports: Vec::new(),
             };
         }
     };
@@ -210,6 +358,7 @@ pub fn try_sync(db: &Database, token: &str, api_url: Option<&str>) -> SyncResult
         failed: 0,
         dashboard_urls: Vec::new(),
         unmarked: 0,
+        reports: Vec::new(),
     };
 
     // 30-second timeout prevents sync from hanging indefinitely
@@ -258,6 +407,7 @@ pub fn try_sync(db: &Database, token: &str, api_url: Option<&str>) -> SyncResult
                     result.synced += 1;
                     let body = response.into_body().read_to_string().unwrap_or_default();
                     result.dashboard_urls.extend(dashboard_url_from_response(api_url, &body));
+                    result.reports.extend(synced_report_from_response(&upload.run_id, &body));
                 } else {
                     let body = match response.into_body().read_to_string() {
                         Ok(b) => b,
@@ -291,6 +441,42 @@ pub fn try_sync(db: &Database, token: &str, api_url: Option<&str>) -> SyncResult
     }
 
     result
+}
+
+/// Serve `responses` in order, one per connection: `(status line, JSON body)`.
+#[cfg(test)]
+pub(crate) fn mock_server(responses: Vec<(&'static str, String)>) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for (status_line, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut buf = vec![0u8; 16384];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// A v1 run details page in the shape `details.get.ts` returns (GAF-777), for
+/// a run of three failures; `ready` sets `verdictsReady` and whether labels are written.
+#[cfg(test)]
+pub(crate) fn details_body(ready: bool) -> String {
+    let (new, main) = if ready {
+        (r#""failureLabel":"new","recentlyFlaky":false"#,
+         r#""failureLabel":"failing_on_main","failingSince":{"commitSha":"def4567890","reportId":"rpt_0"},"recentlyFlaky":false"#)
+    } else {
+        (r#""failureLabel":null"#, r#""failureLabel":null"#)
+    };
+    format!(
+        r#"{{"testRunId":"rpt_1","commitSha":"abc","branch":"feat","framework":"cli","createdAt":"2026-12-02T12:00:00.000Z","summary":{{"passed":0,"failed":3,"skipped":0,"flaky":0,"total":3,"passRate":0}},"tests":[{{"name":"adds","fullName":"adds","status":"failed","durationMs":3,"filePath":"src/math.test.ts","line":null,"error":"boom","errorStack":null,"testKey":"k1",{new}}},{{"name":"logs in [chromium]","fullName":"logs in [chromium]","status":"failed","durationMs":5,"filePath":"e2e/login.spec.ts","line":null,"error":"boom","errorStack":null,"testKey":"k2",{main}}},{{"name":"no key","fullName":"no key","status":"failed","durationMs":1,"filePath":null,"line":null,"error":null,"errorStack":null,"failureLabel":null}}],"verdictsReady":{ready},"pagination":{{"total":3,"limit":500,"offset":0,"hasMore":false}}}}"#
+    )
 }
 
 #[cfg(test)]
@@ -339,6 +525,79 @@ mod tests {
         db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z").unwrap();
         db.insert_pending_upload("run-1", r#"{"runId":"run-1"}"#).unwrap();
         (db, dir)
+    }
+
+    fn report() -> SyncedReport {
+        SyncedReport { run_id: "run-1".into(), project_id: "prj_1".into(), report_id: "rpt_1".into() }
+    }
+
+    #[test]
+    fn fetch_server_verdicts_waits_through_a_404_until_labels_are_ready() {
+        let base = mock_server(vec![
+            ("HTTP/1.1 404 Not Found", r#"{"error":{"code":"NOT_FOUND"}}"#.to_string()),
+            ("HTTP/1.1 200 OK", details_body(false)),
+            ("HTTP/1.1 200 OK", details_body(true)),
+        ]);
+
+        let verdicts = fetch_server_verdicts("gfr_test", Some(&base), &report(), &no_waits(2));
+
+        assert_eq!(verdicts.len(), 2);
+        let new = &verdicts[&("src/math.test.ts".to_string(), "adds".to_string())];
+        assert_eq!((new.label.as_str(), new.source.as_str(), &new.failing_since), ("new", "server", &None));
+        assert!(new.computed_at.is_some());
+        // Matched by the name the CLI sent, Playwright project suffix included.
+        let main = &verdicts[&("e2e/login.spec.ts".to_string(), "logs in [chromium]".to_string())];
+        assert_eq!(main.label, "failing_on_main");
+        assert_eq!(main.failing_since, Some(FailingSince { commit_sha: "def4567890".into(), report_id: "rpt_0".into() }));
+    }
+
+    /// `n` zero-length waits, so a poll test makes `n + 1` requests without sleeping.
+    fn no_waits(n: usize) -> Vec<std::time::Duration> {
+        vec![std::time::Duration::ZERO; n]
+    }
+
+    #[test]
+    fn verdict_poll_delays_back_off_from_half_a_second_to_four_within_twenty() {
+        let ms: Vec<u128> = verdict_poll_delays().iter().map(|d| d.as_millis()).collect();
+        assert_eq!(ms, vec![500, 1000, 2000, 4000, 4000, 4000, 4000]);
+        assert!(ms.iter().sum::<u128>() <= VERDICT_WAIT.as_millis());
+    }
+
+    #[test]
+    fn fetch_server_verdicts_gives_up_when_the_run_never_appears() {
+        let not_found = || ("HTTP/1.1 404 Not Found", r#"{"error":{"code":"NOT_FOUND"}}"#.to_string());
+        // A fourth response would be read only if the poller ignored its last delay.
+        let base = mock_server(vec![not_found(), not_found(), not_found(), ("HTTP/1.1 200 OK", details_body(true))]);
+
+        let verdicts = fetch_server_verdicts("gfr_test", Some(&base), &report(), &no_waits(2));
+
+        assert!(verdicts.is_empty());
+    }
+
+    #[test]
+    fn fetch_server_verdicts_returns_nothing_on_a_rejected_token() {
+        let base = mock_server(vec![("HTTP/1.1 401 Unauthorized", "{}".to_string())]);
+        let verdicts = fetch_server_verdicts("gfr_test", Some(&base), &report(), &no_waits(2));
+        assert!(verdicts.is_empty());
+    }
+
+    #[test]
+    fn synced_report_needs_the_report_id_an_older_server_does_not_send() {
+        let old = r#"{"uploadSessionId":"upl_1","projectId":"prj_1"}"#;
+        assert_eq!(synced_report_from_response("run-1", old), None);
+        let new = r#"{"uploadSessionId":"upl_1","projectId":"prj_1","reportId":"rpt_1","verdicts":null,"verdictsComputedAt":null}"#;
+        assert_eq!(synced_report_from_response("run-1", new), Some(report()));
+    }
+
+    #[test]
+    fn try_sync_records_the_report_each_run_creates() {
+        let (db, _dir) = db_with_pending_upload();
+        let body = r#"{"uploadSessionId":"upl_1","projectId":"prj_1","reportId":"rpt_1","verdicts":null,"verdictsComputedAt":null}"#;
+        let base = mock_server(vec![("HTTP/1.1 202 Accepted", body.to_string())]);
+
+        let result = try_sync(&db, "gfr_test", Some(&base));
+
+        assert_eq!(result.reports, vec![report()]);
     }
 
     #[test]
@@ -454,7 +713,7 @@ mod tests {
         db.finish_run("run-1", &summary, "2026-02-22T10:01:00Z")
             .unwrap();
 
-        let payload = build_ingest_payload(&db, "run-1", &summary).unwrap();
+        let payload = build_ingest_payload(&db, "run-1", &summary, CiContext::default()).unwrap();
         assert_eq!(payload.run_id, "run-1");
         assert_eq!(payload.framework, "vitest");
         assert_eq!(payload.branch, Some("main".to_string()));
@@ -488,7 +747,7 @@ mod tests {
         let summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 1.0 };
         db.finish_run("run-1", &summary, "2026-02-22T10:00:01Z").unwrap();
 
-        let payload = build_ingest_payload(&db, "run-1", &summary).unwrap();
+        let payload = build_ingest_payload(&db, "run-1", &summary, CiContext::default()).unwrap();
 
         let json = serde_json::to_value(&payload).unwrap();
         let test = &json["tests"][0];
@@ -519,7 +778,7 @@ mod tests {
             duration: 0.0,
         };
 
-        let result = build_ingest_payload(&db, "run-1", &summary);
+        let result = build_ingest_payload(&db, "run-1", &summary, CiContext::default());
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("finished_at"));
     }
@@ -532,6 +791,7 @@ mod tests {
             branch: Some("main".to_string()),
             commit_sha: None,
             ci_provider: None,
+            ci: CiContext::default(),
             started_at: "2026-02-22T10:00:00Z".to_string(),
             finished_at: "2026-02-22T10:01:00Z".to_string(),
             summary: IngestSummary {
@@ -566,6 +826,31 @@ mod tests {
         assert!(!json.contains("\"commitSha\""));
         assert!(!json.contains("\"ciProvider\""));
         assert!(!json.contains("\"coverage\""));
+        // An unknown CI field is left out, never sent as null: the ingest API rejects null.
+        for key in ["prNumber", "ciRunId", "ciRunAttempt", "shard", "null"] {
+            assert!(!json.contains(key), "{key} in {json}");
+        }
+    }
+
+    #[test]
+    fn ci_context_sits_at_the_top_level_of_the_payload() {
+        let (db, _dir) = db_with_pending_upload();
+        let summary = RunSummary { total: 0, passed: 0, failed: 0, skipped: 0, duration: 0.0 };
+        db.finish_run("run-1", &summary, "2026-02-22T10:01:00Z").unwrap();
+        let ci = CiContext {
+            pr_number: Some(42),
+            ci_run_id: Some("9001".to_string()),
+            ci_run_attempt: Some(2),
+            shard: Some("2/4".to_string()),
+        };
+
+        let payload = build_ingest_payload(&db, "run-1", &summary, ci).unwrap();
+
+        let json = serde_json::to_value(&payload).unwrap();
+        assert_eq!(json["prNumber"], 42);
+        assert_eq!(json["ciRunId"], "9001");
+        assert_eq!(json["ciRunAttempt"], 2);
+        assert_eq!(json["shard"], "2/4");
     }
 
     #[test]
@@ -605,7 +890,7 @@ mod tests {
         };
         db.record_coverage("run-1", &cov).unwrap();
 
-        let payload = build_ingest_payload(&db, "run-1", &summary).unwrap();
+        let payload = build_ingest_payload(&db, "run-1", &summary, CiContext::default()).unwrap();
         assert!(payload.coverage.is_some());
         let coverage = payload.coverage.unwrap();
         assert_eq!(coverage.format, "lcov");

@@ -27,6 +27,22 @@ pub struct RunMetadata {
     pub dirty: Option<bool>,
 }
 
+/// The pull request, CI run, attempt and shard an upload came from. The ingest API
+/// rejects `null` and out-of-range values, so an unknown or invalid field stays `None`
+/// and is left out of the payload.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CiContext {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_run_attempt: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shard: Option<String>,
+}
+
 /// String constants for test execution status values.
 pub mod status {
     pub const PASSED: &str = "passed";
@@ -214,6 +230,9 @@ pub struct FailureSearchResult {
     pub branch: Option<String>,
     pub commit_sha: Option<String>,
     pub started_at: String,
+    /// The label `gaffer test` showed for this failure. Absent on runs from older CLIs.
+    #[serde(flatten, default)]
+    pub verdict: Option<Verdict>,
 }
 
 // =============================================================================
@@ -280,6 +299,41 @@ pub struct ClassifiedFailure {
     pub classification: FailureClassification,
     /// Flip rate if classified as flaky (0.0-1.0)
     pub flip_rate: Option<f64>,
+    /// The server's label for this failure; when set, `classification` follows it.
+    #[serde(default)]
+    pub server_verdict: Option<Verdict>,
+}
+
+impl ClassifiedFailure {
+    /// The label shown for this failure: the server's when it has one, else the local one.
+    pub fn verdict(&self) -> Verdict {
+        self.server_verdict.clone().unwrap_or_else(|| Verdict {
+            label: self.classification.to_string(),
+            source: "local".to_string(),
+            failing_since: None,
+            computed_at: None,
+        })
+    }
+}
+
+/// A failure's label and where it came from. `source` is `server` (label is
+/// `new`, `failing_on_main` or `flaky`) or `local` (a `FailureClassification`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Verdict {
+    pub label: String,
+    pub source: String,
+    /// The default-branch run where a `failing_on_main` test started failing.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub failing_since: Option<FailingSince>,
+    /// When the CLI read the server's label (RFC 3339). None for local labels.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub computed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FailingSince {
+    pub commit_sha: String,
+    pub report_id: String,
 }
 
 /// Result of classifying all failures in a test run.
@@ -394,6 +448,17 @@ pub struct SyncResult {
     /// marked synced, so a later sync may send them again.
     #[serde(default)]
     pub unmarked: u32,
+    /// Runs the server accepted and named a report for, so their labels can be fetched.
+    #[serde(skip)]
+    pub reports: Vec<SyncedReport>,
+}
+
+/// A synced local run and the server report it creates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncedReport {
+    pub run_id: String,
+    pub project_id: String,
+    pub report_id: String,
 }
 
 /// A pending upload row from SQLite (internal).

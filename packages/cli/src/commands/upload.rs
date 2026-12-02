@@ -53,6 +53,7 @@ pub fn run(args: UploadArgs) -> i32 {
         .as_deref()
         .and_then(|sha| git::read_commit_metadata(sha, Path::new(".")));
 
+    let ci_provider = git::detect_ci_provider();
     let config = UploadConfig {
         token,
         api_url,
@@ -61,6 +62,8 @@ pub fn run(args: UploadArgs) -> i32 {
         branch: args.branch,
         test_framework: args.test_framework,
         test_suite: args.test_suite,
+        ci_provider: ci_provider.clone(),
+        ci: git::detect_ci_context(ci_provider.as_deref(), None),
         timeout_secs: args.timeout_secs,
         max_file_size_mb: args.max_file_size_mb,
         // Read here, not in gaffer-core: `env!` expands against the crate

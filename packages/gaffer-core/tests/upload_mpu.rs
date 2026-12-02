@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use gaffer_core::types::CiContext;
 use gaffer_core::upload::{self, UploadConfig};
 use serde_json::json;
 use tempfile::TempDir;
@@ -26,10 +27,26 @@ fn cfg(api_url: &str) -> UploadConfig {
         branch: Some("main".into()),
         test_framework: Some("playwright".into()),
         test_suite: None,
+        ci_provider: Some("github-actions".into()),
+        ci: CiContext {
+            pr_number: Some(42),
+            ci_run_id: Some("9001".into()),
+            ci_run_attempt: Some(2),
+            shard: Some("2/4".into()),
+        },
         timeout_secs: 30,
         max_file_size_mb: 8 * 1024, // 8 GB so 5 GB MPU fixture isn't rejected
         client_version: "9.9.9-test".into(),
         debug: false,
+    }
+}
+
+/// Matches a multipart body carrying text field `name` with `value`. Lossy: the
+/// file parts are binary, which wiremock's own string matchers refuse.
+fn form_field(name: &'static str, value: &'static str) -> impl Fn(&Request) -> bool {
+    move |req: &Request| {
+        String::from_utf8_lossy(&req.body)
+            .contains(&format!("name=\"{name}\"\r\n\r\n{value}\r\n"))
     }
 }
 
@@ -76,6 +93,12 @@ async fn small_file_routes_to_single_post() {
     Mock::given(method("POST"))
         .and(path("/api/upload"))
         .and(header("X-API-Key", "gfr_test"))
+        // The CI context goes as one form field each (GAF-796).
+        .and(form_field("prNumber", "42"))
+        .and(form_field("ciRunId", "9001"))
+        .and(form_field("ciRunAttempt", "2"))
+        .and(form_field("shard", "2/4"))
+        .and(form_field("ciProvider", "github-actions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(upload_response_body("upl_small")))
         .expect(1)
         .mount(&server)
@@ -110,6 +133,11 @@ async fn mpu_happy_path_with_three_parts() {
         .and(body_partial_json(json!({
             "fileName": "trace2.zip",
             "fileSize": 100 * 1024 * 1024,
+            "prNumber": 42,
+            "ciRunId": "9001",
+            "ciRunAttempt": 2,
+            "shard": "2/4",
+            "ciProvider": "github-actions",
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "uploadId": "mpu_id_1",
@@ -495,7 +523,11 @@ async fn mount_session(server: &MockServer, session_id: &str, opens: u64) {
     Mock::given(method("POST"))
         .and(path("/api/upload/session"))
         .and(body_partial_json(
-            json!({ "tags": { "commitSha": "abc123", "branch": "main" } }),
+            json!({
+                "tags": { "commitSha": "abc123", "branch": "main" },
+                "prNumber": 42, "ciRunId": "9001", "ciRunAttempt": 2, "shard": "2/4",
+                "ciProvider": "github-actions",
+            }),
         ))
         .respond_with(
             ResponseTemplate::new(201).set_body_json(json!({ "uploadSessionId": session_id })),

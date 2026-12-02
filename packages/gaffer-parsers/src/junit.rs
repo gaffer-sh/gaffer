@@ -187,6 +187,7 @@ fn finalize_testcase(ctx: TestcaseContext, id: usize, suite_file: Option<&str>) 
         retry_attempt: None,
         started_at: None,
         worker_index: None,
+        variant: None,
         attachments: Vec::new(),
     }
 }

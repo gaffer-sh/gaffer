@@ -49,11 +49,25 @@ pub fn parse_report(path: &Path, content: &str) -> Result<ParsedReport, String> 
 
 /// Convert a gaffer_parsers::ParsedReport into gaffer_core's ParsedReport.
 fn convert_parsed_report(report: gaffer_parsers::types::ParsedReport) -> ParsedReport {
+    let multi_project = report.metadata["projects"].as_array().is_some_and(|p| p.len() > 1);
     ParsedReport {
         framework: report.framework,
-        tests: report.test_cases.into_iter().map(convert_test_case).collect(),
+        tests: report
+            .test_cases
+            .into_iter()
+            .map(|tc| convert_test_case(with_legacy_name(tc, multi_project)))
+            .collect(),
         duration_ms: report.summary.duration_ms,
     }
+}
+
+/// Put back the ` [project]` suffix the parser moved into `variant` (GAF-794),
+/// so local history and the upload keep one name per project, as before.
+fn with_legacy_name(mut tc: gaffer_parsers::types::TestCase, multi_project: bool) -> gaffer_parsers::types::TestCase {
+    if let (true, Some(variant)) = (multi_project, tc.variant.as_deref()) {
+        tc.full_name = format!("{} [{}]", tc.full_name, variant);
+    }
+    tc
 }
 
 /// Convert a gaffer_parsers::TestCase into gaffer_core's TestEvent.
@@ -308,6 +322,29 @@ mod tests {
         assert!(result.tests[1].error.is_some());
     }
 
+    /// Local names stay what they were before GAF-794 moved the project into `variant`.
+    #[test]
+    fn playwright_local_names_carry_the_project_only_with_several_projects() {
+        let names = |content: &str| -> Vec<String> {
+            let report = parse_report(Path::new("results.json"), content).unwrap();
+            report.tests.into_iter().map(|t| t.name).collect()
+        };
+
+        let two = include_str!("../../../gaffer-parsers/tests/fixtures/playwright-json-variant-two-project.json");
+        assert_eq!(
+            names(two),
+            [
+                "variant.spec.ts > top level check [chromium]",
+                "variant.spec.ts > top level check [webkit]",
+                "variant.spec.ts > Math > adds numbers [chromium]",
+                "variant.spec.ts > Math > adds numbers [webkit]",
+            ]
+        );
+
+        let one = include_str!("../../../gaffer-parsers/tests/fixtures/playwright-json-variant-one-project.json");
+        assert_eq!(names(one), ["variant.spec.ts > top level check", "variant.spec.ts > Math > adds numbers"]);
+    }
+
     #[test]
     fn parse_report_keeps_junit_suite_and_line_on_the_event() {
         let content = r#"<testsuite name="s"><testcase classname="tests.test_bar.TestX" name="test_a" line="7" time="0.1"/></testsuite>"#;
@@ -338,6 +375,7 @@ mod tests {
             retry_attempt: None,
             started_at: None,
             worker_index: None,
+            variant: None,
             attachments: Vec::new(),
         };
         let result = convert_test_case(tc);
@@ -362,6 +400,7 @@ mod tests {
             retry_attempt: Some(1),
             started_at: None,
             worker_index: None,
+            variant: None,
             attachments: Vec::new(),
         };
         let result = convert_test_case(tc);

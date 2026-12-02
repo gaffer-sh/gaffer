@@ -22,7 +22,7 @@ use std::path::Path;
 
 use crate::types::{
     CoverageSummary, ExhaustedUpload, FailureSearchResult, PendingUpload, RecentRun, RunMetadata, RunStatus,
-    RunSummary, TestEvent, TestHistoryEntry,
+    RunSummary, TestEvent, TestHistoryEntry, Verdict,
 };
 
 // Internal types for intelligence queries — these don't cross the NAPI boundary.
@@ -55,6 +55,7 @@ const MIGRATION_002: &str = include_str!("migrations/002_coverage_columns.sql");
 const MIGRATION_003: &str = include_str!("migrations/003_test_identity.sql");
 const MIGRATION_004: &str = include_str!("migrations/004_run_status_check.sql");
 const MIGRATION_005: &str = include_str!("migrations/005_run_dirty.sql");
+const MIGRATION_006: &str = include_str!("migrations/006_failure_verdict.sql");
 
 /// How long a connection waits on another `gaffer` process's write lock before
 /// returning SQLITE_BUSY (two `gaffer test` runs in one checkout).
@@ -138,6 +139,9 @@ impl Database {
         if version < 5 {
             self.apply_additive_migration(MIGRATION_005)?;
         }
+        if version < 6 {
+            self.apply_additive_migration(MIGRATION_006)?;
+        }
 
         Ok(())
     }
@@ -219,6 +223,24 @@ impl Database {
                 test.suite,
                 test.line,
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Record the label shown for a failed test, matched by name and file path.
+    pub fn set_failure_verdict(
+        &self,
+        run_id: &str,
+        name: &str,
+        file_path: Option<&str>,
+        verdict: &Verdict,
+    ) -> Result<(), rusqlite::Error> {
+        let json = serde_json::to_string(verdict)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.conn.execute(
+            "UPDATE test_executions SET verdict = ?1
+             WHERE run_id = ?2 AND name = ?3 AND file_path IS ?4 AND status = 'failed'",
+            params![json, run_id, name, file_path],
         )?;
         Ok(())
     }
@@ -749,7 +771,7 @@ impl Database {
     ) -> Result<Vec<FailureSearchResult>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             "SELECT te.name, te.file_path, te.error_message, te.duration_ms,
-                    tr.branch, tr.commit_sha, tr.started_at
+                    tr.branch, tr.commit_sha, tr.started_at, te.verdict
              FROM test_executions te
              JOIN test_runs tr ON te.run_id = tr.id
              WHERE tr.status = 'finished' AND te.status = 'failed'
@@ -767,6 +789,10 @@ impl Database {
                 branch: row.get(4)?,
                 commit_sha: row.get(5)?,
                 started_at: row.get(6)?,
+                // A row this CLI cannot read shows no label rather than failing the query.
+                verdict: row
+                    .get::<_, Option<String>>(7)?
+                    .and_then(|json| serde_json::from_str(&json).ok()),
             })
         })?;
 
@@ -1093,7 +1119,7 @@ mod tests {
             .conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         // Foreign keys are back on, so deleting a run still cascades.
         db.conn.execute("DELETE FROM test_runs WHERE id = 'done'", []).unwrap();
         assert_eq!(db.get_test_count("done").unwrap(), 0);

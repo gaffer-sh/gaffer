@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use gaffer_core::types::CiContext;
 use gaffer_core::upload::CommitMetadata;
 
 /// Detect the current git branch. CI env vars take priority.
@@ -146,6 +147,78 @@ pub fn detect_ci_provider() -> Option<String> {
     None
 }
 
+/// Pull request, CI run and attempt from the CI environment, for the providers whose
+/// variables we know; none of them outside CI. Shard is `shard_flag`, else
+/// `GAFFER_SHARD`: set by hand, so it is kept outside CI too.
+pub fn detect_ci_context(ci_provider: Option<&str>, shard_flag: Option<String>) -> CiContext {
+    ci_context_from(ci_provider, shard_flag, |name| std::env::var(name).ok())
+}
+
+/// The ingest API caps integers at i32 and rejects 0; a value outside that is dropped.
+fn positive_i32(value: &str) -> Option<i32> {
+    value.parse().ok().filter(|n| *n >= 1)
+}
+
+/// The ingest API caps these strings by length; a longer or empty value is dropped.
+pub fn bounded(value: String, max_len: usize) -> Option<String> {
+    (!value.is_empty() && value.len() <= max_len).then_some(value)
+}
+
+/// `pull_request.number` from the GitHub Actions event payload, else the number in a
+/// `refs/pull/<n>/merge` ref. The payload comes first: on `pull_request_target` the
+/// ref is the base branch. None on push events or an unreadable payload.
+fn github_pr_number(event_path: Option<String>, git_ref: Option<String>) -> Option<i32> {
+    event_path
+        .and_then(|path| github_event_pr_number(&path))
+        .or_else(|| git_ref?.strip_prefix("refs/pull/")?.strip_suffix("/merge").and_then(positive_i32))
+}
+
+fn github_event_pr_number(event_path: &str) -> Option<i32> {
+    #[derive(serde::Deserialize)]
+    struct Event {
+        pull_request: Option<PullRequest>,
+    }
+    #[derive(serde::Deserialize)]
+    struct PullRequest {
+        number: i64,
+    }
+    let event: Event = serde_json::from_str(&std::fs::read_to_string(event_path).ok()?).ok()?;
+    i32::try_from(event.pull_request?.number).ok().filter(|n| *n >= 1)
+}
+
+fn ci_context_from(
+    ci_provider: Option<&str>,
+    shard_flag: Option<String>,
+    env: impl Fn(&str) -> Option<String>,
+) -> CiContext {
+    let shard = shard_flag.or_else(|| env("GAFFER_SHARD")).and_then(|s| bounded(s, 32));
+    let (pr_number, run_id, attempt) = match ci_provider {
+        Some("github-actions") => (
+            github_pr_number(env("GITHUB_EVENT_PATH"), env("GITHUB_REF")),
+            env("GITHUB_RUN_ID"),
+            env("GITHUB_RUN_ATTEMPT"),
+        ),
+        Some("gitlab") => (
+            env("CI_MERGE_REQUEST_IID").and_then(|iid| positive_i32(&iid)),
+            env("CI_PIPELINE_ID"),
+            None,
+        ),
+        // CIRCLE_PULL_REQUEST is the PR's URL, ending in its number.
+        Some("circleci") => (
+            env("CIRCLE_PULL_REQUEST").and_then(|url| url.rsplit('/').next().and_then(positive_i32)),
+            env("CIRCLE_WORKFLOW_ID"),
+            None,
+        ),
+        _ => (None, None, None),
+    };
+    CiContext {
+        pr_number,
+        ci_run_id: run_id.and_then(|id| bounded(id, 128)),
+        ci_run_attempt: attempt.and_then(|a| positive_i32(&a)),
+        shard,
+    }
+}
+
 /// Detect the default branch name for the repository.
 /// Tries `git symbolic-ref refs/remotes/origin/HEAD`, then falls back to
 /// checking if "main" or "master" branches exist locally.
@@ -205,6 +278,117 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "git {args:?} failed");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn ci(provider: Option<&str>, vars: &[(&str, &str)]) -> CiContext {
+        let vars: std::collections::HashMap<String, String> =
+            vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        ci_context_from(provider, None, |name| vars.get(name).cloned())
+    }
+
+    fn event_file(dir: &Path, json: &str) -> String {
+        let path = dir.join("event.json");
+        std::fs::write(&path, json).unwrap();
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn github_actions_reads_run_attempt_and_the_event_pr_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = event_file(dir.path(), r#"{"pull_request":{"number":42}}"#);
+        let context = ci(
+            Some("github-actions"),
+            &[
+                ("GITHUB_RUN_ID", "9001"),
+                ("GITHUB_RUN_ATTEMPT", "2"),
+                ("GITHUB_EVENT_PATH", &event),
+                // pull_request_target: the ref is the base branch, the payload wins.
+                ("GITHUB_REF", "refs/heads/main"),
+                ("GAFFER_SHARD", "2/4"),
+            ],
+        );
+        assert_eq!(
+            context,
+            CiContext {
+                pr_number: Some(42),
+                ci_run_id: Some("9001".into()),
+                ci_run_attempt: Some(2),
+                shard: Some("2/4".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn github_actions_falls_back_to_the_pull_ref() {
+        let vars = [("GITHUB_EVENT_PATH", "/no/such/event.json"), ("GITHUB_REF", "refs/pull/17/merge")];
+        assert_eq!(ci(Some("github-actions"), &vars).pr_number, Some(17));
+    }
+
+    #[test]
+    fn github_actions_push_has_no_pr_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = event_file(dir.path(), r#"{"ref":"refs/heads/main"}"#);
+        let vars = [("GITHUB_EVENT_PATH", event.as_str()), ("GITHUB_REF", "refs/heads/main")];
+        assert_eq!(ci(Some("github-actions"), &vars).pr_number, None);
+    }
+
+    #[test]
+    fn github_actions_malformed_values_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = event_file(dir.path(), "not json");
+        let long_id = "1".repeat(129);
+        let context = ci(
+            Some("github-actions"),
+            &[
+                ("GITHUB_RUN_ID", &long_id),
+                ("GITHUB_RUN_ATTEMPT", "0"),
+                ("GITHUB_EVENT_PATH", &event),
+                ("GITHUB_REF", "refs/pull/abc/merge"),
+                ("GAFFER_SHARD", "a-shard-name-longer-than-32-chars"),
+            ],
+        );
+        assert_eq!(context, CiContext::default());
+        let huge = event_file(dir.path(), r#"{"pull_request":{"number":2147483648}}"#);
+        assert_eq!(ci(Some("github-actions"), &[("GITHUB_EVENT_PATH", &huge)]).pr_number, None);
+        assert_eq!(ci(Some("github-actions"), &[("GITHUB_RUN_ATTEMPT", "2147483648")]).ci_run_attempt, None);
+        assert_eq!(ci(Some("github-actions"), &[("GITHUB_RUN_ID", "")]).ci_run_id, None);
+    }
+
+    #[test]
+    fn gitlab_reads_pipeline_and_merge_request() {
+        let context = ci(Some("gitlab"), &[("CI_PIPELINE_ID", "555"), ("CI_MERGE_REQUEST_IID", "12")]);
+        assert_eq!(context.ci_run_id.as_deref(), Some("555"));
+        assert_eq!(context.pr_number, Some(12));
+        assert_eq!(context.ci_run_attempt, None);
+        // Not a merge request pipeline, or a malformed iid.
+        assert_eq!(ci(Some("gitlab"), &[("CI_PIPELINE_ID", "555")]).pr_number, None);
+        assert_eq!(ci(Some("gitlab"), &[("CI_MERGE_REQUEST_IID", "-3")]).pr_number, None);
+    }
+
+    #[test]
+    fn circleci_reads_workflow_and_the_pr_url_number() {
+        let context = ci(
+            Some("circleci"),
+            &[
+                ("CIRCLE_WORKFLOW_ID", "5a1b0c3e-0000-4000-8000-000000000000"),
+                ("CIRCLE_PULL_REQUEST", "https://github.com/acme/app/pull/88"),
+            ],
+        );
+        assert_eq!(context.ci_run_id.as_deref(), Some("5a1b0c3e-0000-4000-8000-000000000000"));
+        assert_eq!(context.pr_number, Some(88));
+        assert_eq!(ci(Some("circleci"), &[]).pr_number, None);
+        let malformed = [("CIRCLE_PULL_REQUEST", "https://github.com/acme/app/pull/")];
+        assert_eq!(ci(Some("circleci"), &malformed).pr_number, None);
+    }
+
+    #[test]
+    fn outside_ci_only_a_hand_set_shard_is_sent() {
+        let vars = [("GITHUB_RUN_ID", "9001"), ("CI_PIPELINE_ID", "555"), ("CIRCLE_PULL_REQUEST", "x/pull/1")];
+        assert_eq!(ci(None, &vars), CiContext::default());
+        // Another recognised provider whose variables we do not map yet.
+        assert_eq!(ci(Some("buildkite"), &vars), CiContext::default());
+        let flagged = ci_context_from(None, Some("1/3".into()), |_| Some("2/3".into()));
+        assert_eq!(flagged, CiContext { shard: Some("1/3".into()), ..CiContext::default() });
     }
 
     #[test]

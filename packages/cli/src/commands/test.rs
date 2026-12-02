@@ -37,11 +37,13 @@ fn fail_run(core: &GafferCore, run_id: &str) {
 }
 
 /// Run the test command: spawn child, parse reports, store, analyze, print, sync.
-pub fn run(config: &Config, command: &[String], explicit_reports: &[String], format: &OutputFormat, show_errors: bool, compare: Option<&str>, fail_on: Option<&FailOn>) -> Result<i32> {
+#[allow(clippy::too_many_arguments)]
+pub fn run(config: &Config, command: &[String], explicit_reports: &[String], format: &OutputFormat, show_errors: bool, compare: Option<&str>, fail_on: Option<&FailOn>, shard: Option<String>) -> Result<i32> {
     // 1. Detect git metadata
     let branch = git::detect_branch();
     let commit = git::detect_commit();
     let ci_provider = git::detect_ci_provider();
+    let mut ci = git::detect_ci_context(ci_provider.as_deref(), shard);
     let dirty = git::detect_dirty();
 
     // 2. Initialize gaffer-core
@@ -121,6 +123,9 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
                     Ok(report) => {
                         if framework == "unknown" {
                             framework = report.framework.clone();
+                        }
+                        if ci.shard.is_none() && report.framework == "playwright" {
+                            ci.shard = playwright_shard(&content);
                         }
                         all_tests.extend(report.tests);
                         recognized_files += 1;
@@ -205,7 +210,7 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
 
     let end_run_start = std::time::Instant::now();
     let report = core
-        .end_run(&run_id, &run_summary)
+        .end_run_with_ci(&run_id, &run_summary, ci)
         .inspect_err(|_| fail_run(&core, &run_id))
         .context("Failed to end run")?;
     debug_timing!("[gaffer] End run (finalize + intelligence + payload): {:.1}ms", end_run_start.elapsed().as_secs_f64() * 1000.0);
@@ -245,12 +250,16 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
     let baseline_branch = compare
         .map(|s| s.to_string())
         .or_else(git::detect_default_branch);
-    let classification = core.classify_failures(
+    let mut classification = core.classify_failures(
         &run_id,
         baseline_branch.as_deref(),
         &all_tests,
     );
     debug_timing!("[gaffer] Classification: {:.1}ms", classify_start.elapsed().as_secs_f64() * 1000.0);
+    // Timed apart: this waits on the server for up to 20 s.
+    let label_start = std::time::Instant::now();
+    core.label_failures(&run_id, sync_result.as_ref(), &mut classification);
+    debug_timing!("[gaffer] Server labels: {:.1}ms", label_start.elapsed().as_secs_f64() * 1000.0);
 
     debug_timing!("[gaffer] Total post-test: {:.1}ms", post_test_start.elapsed().as_secs_f64() * 1000.0);
 
@@ -326,6 +335,26 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
     Ok(final_exit_code)
 }
 
+/// `config.shard` of a Playwright JSON report as `current/total`; None when the run
+/// was not sharded.
+fn playwright_shard(content: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Report {
+        config: ReportConfig,
+    }
+    #[derive(serde::Deserialize)]
+    struct ReportConfig {
+        shard: Option<Shard>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Shard {
+        current: u32,
+        total: u32,
+    }
+    let shard = serde_json::from_str::<Report>(content).ok()?.config.shard?;
+    git::bounded(format!("{}/{}", shard.current, shard.total), 32)
+}
+
 /// Spawn a child process. When `redirect_stdout` is true, the child's stdout
 /// is sent to stderr so that only gaffer's JSON output occupies stdout.
 fn spawn_child(command: &[String], redirect_stdout: bool) -> Result<i32> {
@@ -397,4 +426,18 @@ fn resolve_explicit_reports(
     }
 
     files
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playwright_shard_reads_config_shard() {
+        let sharded = r#"{"config":{"shard":{"current":2,"total":4},"projects":[]},"suites":[]}"#;
+        assert_eq!(playwright_shard(sharded).as_deref(), Some("2/4"));
+        assert_eq!(playwright_shard(r#"{"config":{"shard":null},"suites":[]}"#), None);
+        assert_eq!(playwright_shard(r#"{"config":{},"suites":[]}"#), None);
+        assert_eq!(playwright_shard("not json"), None);
+    }
 }

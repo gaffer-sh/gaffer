@@ -54,6 +54,9 @@ pub struct TestCase {
     /// Index of the parallel worker that ran the test, when the format reports it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worker_index: Option<u32>,
+    /// The Playwright project the test ran in. Other formats leave it None.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
     /// Files the test attached (trace, screenshot, video), from its last attempt.
     /// Only Playwright JSON populates this.
     #[serde(skip_serializing_if = "Vec::is_empty")]

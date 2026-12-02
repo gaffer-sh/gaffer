@@ -32,6 +32,8 @@ use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::Semaphore;
 
+use crate::types::CiContext;
+
 const DEFAULT_API_URL: &str = "https://app.gaffer.sh";
 
 /// Dashboard page for an upload session. Links to the session rather than the
@@ -207,6 +209,9 @@ pub struct UploadConfig {
     pub branch: Option<String>,
     pub test_framework: Option<String>,
     pub test_suite: Option<String>,
+    pub ci_provider: Option<String>,
+    /// Pull request, CI run, attempt and shard, sent as top-level fields (GAF-796).
+    pub ci: CiContext,
     pub timeout_secs: u64,
     /// Per-file size limit in megabytes. Files exceeding this are rejected
     /// up front as a user error before any HTTP traffic.
@@ -230,6 +235,8 @@ impl std::fmt::Debug for UploadConfig {
             .field("branch", &self.branch)
             .field("test_framework", &self.test_framework)
             .field("test_suite", &self.test_suite)
+            .field("ci_provider", &self.ci_provider)
+            .field("ci", &self.ci)
             .field("timeout_secs", &self.timeout_secs)
             .field("max_file_size_mb", &self.max_file_size_mb)
             .field("client_version", &self.client_version)
@@ -261,6 +268,19 @@ impl UploadConfig {
             commit.insert_tags(&mut obj);
         }
         serde_json::Value::Object(obj)
+    }
+
+    /// The CI context as top-level request fields. Unknown ones are left out:
+    /// every upload route rejects `null` or an empty value.
+    pub fn ci_fields(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut fields = match serde_json::to_value(&self.ci) {
+            Ok(serde_json::Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        if let Some(provider) = &self.ci_provider {
+            fields.insert("ciProvider".into(), provider.clone().into());
+        }
+        fields
     }
 }
 
@@ -664,7 +684,8 @@ async fn open_session(client: &Client, config: &UploadConfig) -> UploadResult<St
         "{}/api/upload/session",
         config.api_url().trim_end_matches('/')
     );
-    let body = serde_json::json!({ "tags": config.tags() });
+    let mut body = config.ci_fields();
+    body.insert("tags".into(), config.tags());
     let send = || async {
         client
             .post(&url)
@@ -988,6 +1009,13 @@ async fn upload_small_bundle<T: for<'de> Deserialize<'de>>(
             form = form.part("files", part);
         }
         form = form.text("tags", tags_json.clone());
+        for (name, value) in config.ci_fields() {
+            let text = match value {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            };
+            form = form.text(name, text);
+        }
 
         let mut req = client
             .post(&url)
@@ -1016,6 +1044,8 @@ struct MpuCreateRequest<'a> {
     file_name: &'a str,
     file_size: u64,
     tags: serde_json::Value,
+    #[serde(flatten)]
+    ci: serde_json::Map<String, serde_json::Value>,
     /// Join this open multi-file session instead of creating one (GAF-255).
     #[serde(skip_serializing_if = "Option::is_none")]
     upload_session_id: Option<&'a str>,
@@ -1068,6 +1098,7 @@ async fn upload_mpu<T: for<'de> Deserialize<'de>>(
         file_name: &file.relative_path,
         file_size: file.size,
         tags: config.tags(),
+        ci: config.ci_fields(),
         upload_session_id: session,
     };
     let create_send = || async {
@@ -1597,6 +1628,8 @@ mod tests {
             branch: None,
             test_framework: None,
             test_suite: None,
+            ci_provider: None,
+            ci: CiContext::default(),
             timeout_secs: 30,
             max_file_size_mb: 100,
             client_version: "9.9.9-test".into(),

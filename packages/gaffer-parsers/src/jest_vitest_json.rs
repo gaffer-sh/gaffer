@@ -82,6 +82,7 @@ impl Parser for JestVitestParser {
                     retry_attempt: None,
                     started_at: None,
                     worker_index: None,
+                    variant: None,
                     attachments: Vec::new(),
                 });
             }
@@ -112,6 +113,7 @@ impl Parser for JestVitestParser {
                     retry_attempt: None,
                     started_at: None,
                     worker_index: None,
+                    variant: None,
                     attachments: Vec::new(),
                 });
             }

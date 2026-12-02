@@ -133,10 +133,8 @@ fn collect_test_cases(
                 .collect();
             full_name_parts.push(&spec.title);
 
-            let mut full_name = full_name_parts.join(" > ");
-            if multi_project && !test.project_name.is_empty() {
-                full_name = format!("{} [{}]", full_name, test.project_name);
-            }
+            let full_name = full_name_parts.join(" > ");
+            let variant = (!test.project_name.is_empty()).then(|| test.project_name.clone());
 
             let last_result = test.results.last();
 
@@ -171,6 +169,7 @@ fn collect_test_cases(
                 retry_attempt,
                 started_at,
                 worker_index,
+                variant,
                 attachments: last_result.map(extract_attachments).unwrap_or_default(),
             });
         }
