@@ -50,7 +50,9 @@ fn a_run_with_no_token_says_results_were_not_uploaded() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("Results were not uploaded") && stderr.contains("GAFFER_PROJECT_TOKEN"),
+        stderr.contains("Results were not uploaded")
+            && stderr.contains("gaffer login")
+            && stderr.contains("GAFFER_PROJECT_TOKEN"),
         "stderr was: {stderr}"
     );
 }
@@ -151,4 +153,57 @@ fn discovered_report_that_fails_to_parse_is_named_after_the_summary() {
         .unwrap_or_else(|| panic!("no parse-failure note; stderr: {stderr}"));
     assert!(note.contains(".gaffer/reports/playwright-results.json"), "note: {note}");
     assert!(note.contains("not included in this run"), "note: {note}");
+}
+
+/// Run `gaffer test -- sh -c <script>` with human output in a fresh project dir; returns stderr.
+fn run_human(script: &str) -> String {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaffer"));
+    for var in ["GAFFER_PROJECT_TOKEN", "GAFFER_UPLOAD_TOKEN", "GAFFER_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"] {
+        cmd.env_remove(var);
+    }
+    let output = cmd
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .env("NO_COLOR", "1")
+        .args(["test", "--data-dir"])
+        .arg(dir.path())
+        .args(["--", "sh", "-c", script])
+        .output()
+        .expect("failed to spawn gaffer");
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// GAF-793: a command that fails before writing any report gets no "0 passed" or Health line.
+#[test]
+fn a_failed_command_with_no_report_says_so_instead_of_a_score() {
+    let stderr = run_human("exit 101");
+    assert!(stderr.contains("exited with code 101 and gaffer read no test results"), "stderr: {stderr}");
+    assert!(!stderr.contains("0 passed"), "stderr: {stderr}");
+    assert!(!stderr.contains("Health:"), "stderr: {stderr}");
+    assert!(stderr.contains("No report files found"), "stderr: {stderr}");
+}
+
+/// GAF-793: a failed command whose report holds no tests gets the same line.
+#[test]
+fn a_failed_command_with_an_empty_report_says_so_instead_of_a_score() {
+    let stderr = run_human(r#"mkdir -p test-reports && echo '<testsuite name="s" tests="0"/>' > test-reports/junit.xml && exit 1"#);
+    assert!(stderr.contains("exited with code 1 and gaffer read no test results"), "stderr: {stderr}");
+    assert!(!stderr.contains("0 passed"), "stderr: {stderr}");
+    assert!(!stderr.contains("Health:"), "stderr: {stderr}");
+}
+
+/// GAF-727: a runner that exits non-zero with an all-pass report is not read as healthy.
+#[test]
+fn a_nonzero_exit_with_an_all_pass_report_is_marked_incomplete() {
+    let stderr = run_human(&format!("mkdir -p test-reports && echo '{JUNIT_ONE_PASS}' > test-reports/junit.xml && exit 1"));
+    let lines: Vec<&str> = stderr.lines().collect();
+    let top = lines.iter().position(|l| l.starts_with("gaffer  1 passed")).unwrap_or_else(|| panic!("stderr: {stderr}"));
+    assert!(
+        lines[top + 1].starts_with("Runner exited 1 with no failed tests in the report: the run may be incomplete."),
+        "stderr: {stderr}"
+    );
+    assert_eq!(lines[top + 2], "Health: not shown (runner exited 1)", "stderr: {stderr}");
 }

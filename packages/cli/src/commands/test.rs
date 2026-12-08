@@ -264,9 +264,12 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
     debug_timing!("[gaffer] Total post-test: {:.1}ms", post_test_start.elapsed().as_secs_f64() * 1000.0);
 
     match format {
+        OutputFormat::Human if exit_code != 0 && report.summary.total == 0 => {
+            summary::print_no_results(exit_code, sync_result.as_ref());
+        }
         OutputFormat::Human => {
             let error_failures = if show_errors { &failures[..] } else { &[] };
-            summary::print_report(&report, error_failures, &context_files, coverage_summary.as_ref(), sync_result.as_ref(), comparison.as_ref(), &classification);
+            summary::print_report(&report, exit_code, error_failures, &context_files, coverage_summary.as_ref(), sync_result.as_ref(), comparison.as_ref(), &classification);
         }
         OutputFormat::Json => {
             if let Err(e) = json::print_json(&report, &failures, &context_files, coverage_summary.as_ref(), sync_result.as_ref(), comparison.as_ref(), &classification) {
@@ -281,7 +284,7 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
     } else if config.token.is_none() {
         eprintln!(
             "\n[gaffer] Results were not uploaded: no project token. \
-             Set GAFFER_PROJECT_TOKEN or pass --token <gfr_…>."
+             Run `gaffer login`. In CI, set GAFFER_PROJECT_TOKEN or pass --token <gfr_…>."
         );
     }
 

@@ -126,14 +126,15 @@ fn resolve_token(
                 oidc::print_auth_success();
                 Ok(token)
             }
+            Err(e @ oidc::OidcError::Rejected(_)) => Err(UploadError::user("oidc_rejected", e.user_message())),
             Err(e) => Err(UploadError::user("missing_token", e.user_message())),
         };
     }
 
     Err(UploadError::user(
         "missing_token",
-        "Project token not provided. Pass --token, set GAFFER_PROJECT_TOKEN, or on GitHub Actions \
-         grant `permissions: id-token: write` so gaffer can authenticate automatically.",
+        "Project token not provided. Run `gaffer login`. In CI, set GAFFER_PROJECT_TOKEN, pass --token, \
+         or on GitHub Actions grant `permissions: id-token: write` so gaffer can authenticate automatically.",
     ))
 }
 
@@ -240,6 +241,7 @@ fn classify_cause(err: &UploadError) -> &'static str {
     match err {
         UploadError::UserError { kind, .. } => match *kind {
             "missing_token" => "no project token was supplied",
+            "oidc_rejected" => "the dashboard refused the GitHub Actions OIDC token exchange",
             "no_files" => "the path did not resolve to any files",
             "file_too_large" => "a file exceeds the configured per-file limit",
             "path_not_found" => "the path does not exist or is unreadable",
@@ -268,7 +270,8 @@ fn classify_cause(err: &UploadError) -> &'static str {
 fn suggested_fix(err: &UploadError) -> &'static str {
     match err {
         UploadError::UserError { kind, .. } => match *kind {
-            "missing_token" => "pass --token <gfr_…>, set GAFFER_PROJECT_TOKEN, or on GitHub Actions grant `permissions: id-token: write` for automatic auth",
+            "missing_token" => "run `gaffer login`; in CI set GAFFER_PROJECT_TOKEN, pass --token <gfr_…>, or on GitHub Actions grant `permissions: id-token: write` for automatic auth",
+            "oidc_rejected" => "follow the dashboard's message above (for an unlinked repository, connect it to a Gaffer project), or set GAFFER_PROJECT_TOKEN",
             "no_files" => "verify the path or glob expands to at least one file",
             "file_too_large" => "raise --max-file-size-mb or split the file",
             "path_not_found" => "double-check the path and CI working directory",
@@ -413,14 +416,18 @@ mod tests {
     }
 
     #[test]
-    fn resolve_token_missing_everything_hints_at_id_token_permission() {
+    fn resolve_token_missing_everything_points_at_gaffer_login_then_ci_options() {
         let _lock = ENV_MUTEX.lock().unwrap();
         clear_token_env();
 
         let err = resolve_token(None, None, None).unwrap_err();
 
         assert_eq!(err.kind(), "missing_token");
-        assert!(err.to_string().contains("id-token: write"));
+        for text in [err.to_string(), suggested_fix(&err).to_string()] {
+            let login = text.find("gaffer login").unwrap_or_else(|| panic!("no gaffer login: {text}"));
+            assert!(login < text.find("GAFFER_PROJECT_TOKEN").unwrap(), "{text}");
+            assert!(text.contains("--token") && text.contains("id-token: write"), "{text}");
+        }
     }
 
     #[test]
@@ -438,7 +445,11 @@ mod tests {
         let err = resolve_token(None, None, Some(&base)).unwrap_err();
 
         clear_token_env();
-        assert_eq!(err.kind(), "missing_token");
+        assert_eq!(err.kind(), "oidc_rejected");
         assert_eq!(err.to_string(), description);
+        assert!(!classify_cause(&err).contains("no project token"), "{}", classify_cause(&err));
+        let fix = suggested_fix(&err);
+        assert!(fix.contains("connect it to a Gaffer project") && fix.contains("GAFFER_PROJECT_TOKEN"), "{fix}");
+        assert!(!fix.contains("id-token"), "{fix}");
     }
 }

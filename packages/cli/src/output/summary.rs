@@ -552,8 +552,26 @@ pub fn print_context(context_files: &[PathBuf]) {
     }
 }
 
+/// In place of the report when the wrapped command failed and gaffer read no tests (GAF-793).
+/// Some runners (plain `cargo test`) write no report even when tests ran, so this
+/// does not claim that no test ran.
+pub fn print_no_results(exit_code: i32, sync_result: Option<&SyncResult>) {
+    eprintln!(
+        "\n{}",
+        format!(
+            "gaffer  the command exited with code {exit_code} and gaffer read no test results \
+             (it likely failed before any test ran; check the output above)"
+        )
+        .red()
+    );
+    if let Some(sync) = sync_result {
+        print_sync(sync);
+    }
+}
+
 /// Print the full enriched report.
-pub fn print_report(report: &RunReport, failures: &[&TestEvent], context_files: &[PathBuf], coverage: Option<&CoverageSummary>, sync_result: Option<&SyncResult>, comparison: Option<&ComparisonResult>, classification: &ClassificationResult) {
+#[allow(clippy::too_many_arguments)]
+pub fn print_report(report: &RunReport, exit_code: i32, failures: &[&TestEvent], context_files: &[PathBuf], coverage: Option<&CoverageSummary>, sync_result: Option<&SyncResult>, comparison: Option<&ComparisonResult>, classification: &ClassificationResult) {
     let duration_secs = report.summary.duration / 1000.0;
     print_summary(
         report.summary.passed,
@@ -562,7 +580,18 @@ pub fn print_report(report: &RunReport, failures: &[&TestEvent], context_files: 
         duration_secs,
     );
 
-    if let Some(health) = &report.health {
+    // A crashed setup, a coverage threshold or a chained command can each exit non-zero on an all-pass report (GAF-727).
+    if exit_code != 0 && report.summary.failed == 0 && report.summary.total > 0 {
+        eprintln!(
+            "{}",
+            format!(
+                "Runner exited {exit_code} with no failed tests in the report: the run may be incomplete. \
+                 Check its output for setup or collection errors, a coverage threshold, or a later command."
+            )
+            .red()
+        );
+        eprintln!("Health: {}", format!("not shown (runner exited {exit_code})").yellow());
+    } else if let Some(health) = &report.health {
         print_health(health, report.intelligence.as_ref());
     }
 
