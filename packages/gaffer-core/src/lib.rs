@@ -1788,6 +1788,23 @@ mod tests {
         assert_eq!(labels(&result), vec![(Some("a.ts".to_string()), FailureClassification::Unknown)]);
     }
 
+    /// GAF-736: a vitest JUnit name reaches the Unclassified list decoded, with its file.
+    #[test]
+    fn unclassified_failure_from_vitest_junit_has_decoded_name_and_file() {
+        let (core, _dir) = test_core();
+        let xml = r#"<testsuites><testsuite name="tests/sec.spec.ts">
+            <testcase classname="tests/sec.spec.ts" name="toAbsoluteCallbackURL &gt; makes a path absolute"><failure message="x"/></testcase>
+        </testsuite></testsuites>"#;
+        let events = parsers::parse_report(std::path::Path::new("junit.xml"), xml).unwrap().tests;
+
+        let result = core.classify_failures("run", None, &events);
+
+        let f = &result.classified_failures[0];
+        assert_eq!(f.classification, FailureClassification::Unknown);
+        assert_eq!(f.name, "tests/sec.spec.ts > toAbsoluteCallbackURL > makes a path absolute");
+        assert_eq!(f.file_path.as_deref(), Some("tests/sec.spec.ts"));
+    }
+
     #[test]
     fn classify_same_name_in_different_files_separately() {
         let (core, _dir) = test_core();

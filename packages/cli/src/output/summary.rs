@@ -93,41 +93,46 @@ pub fn print_health(health: &HealthScore, intelligence: Option<&TestIntelligence
     }
 }
 
-/// Print flaky test entries. Shared by `print_flaky` (capped at 5) and `print_flaky_list` (all).
-fn print_flaky_entries(flaky: &[FlakyTestResult], max: Option<usize>, show_score: bool) {
-    let display_count = max.unwrap_or(flaky.len()).min(flaky.len());
-
-    for t in flaky.iter().take(display_count) {
-        let pct = (t.flip_rate * 100.0).round().max(0.0) as u32;
-        if show_score {
-            eprintln!(
-                "   {} > {} — {}% flip rate ({}/{} runs), score: {:.2}",
-                t.file_path, t.test_name, pct, t.flip_count, t.total_runs, t.composite_score
-            );
-        } else {
-            eprintln!(
-                "   {} > {} — {}% flip rate ({}/{} runs)",
-                t.file_path, t.test_name, pct, t.flip_count, t.total_runs
-            );
-        }
-    }
-
-    if let Some(max) = max {
-        if flaky.len() > max {
-            eprintln!("   ... and {} more", flaky.len() - max);
-        }
-    }
+/// `   <file> > <name> — <pct>% flip rate (<flips>/<runs> runs)`.
+fn flaky_line(t: &FlakyTestResult) -> String {
+    let pct = (t.flip_rate * 100.0).round().max(0.0) as u32;
+    format!(
+        "   {} > {} — {}% flip rate ({}/{} runs)",
+        t.file_path, t.test_name, pct, t.flip_count, t.total_runs
+    )
 }
 
-/// Print flaky test information (used by `gaffer test` output).
-pub fn print_flaky(intelligence: &TestIntelligence) {
-    let flaky = &intelligence.flaky_tests;
-    if flaky.is_empty() {
-        return;
+/// The one Flaky section of `gaffer test` (GAF-316): this run's failures labeled
+/// flaky first, then the other flaky tests from history, up to 5. Each test once.
+fn flaky_lines(history: &[FlakyTestResult], failing: &[&ClassifiedFailure]) -> Vec<String> {
+    let same = |f: &ClassifiedFailure, t: &FlakyTestResult| {
+        f.name == t.test_name && f.file_path.as_deref().unwrap_or_default() == t.file_path
+    };
+    let others: Vec<_> = history.iter().filter(|t| !failing.iter().any(|f| same(f, t))).collect();
+    if failing.is_empty() && others.is_empty() {
+        return Vec::new();
     }
 
-    eprintln!("{}", format!("Flaky: {}", plural(flaky.len(), "test")).yellow());
-    print_flaky_entries(flaky, Some(5), false);
+    let mut lines = vec![format!("Flaky: {}", plural(failing.len() + others.len(), "test")).yellow().to_string()];
+    for f in failing {
+        let line = history.iter().find(|t| same(f, t)).map(flaky_line).unwrap_or_else(|| {
+            let rate = f.flip_rate.map(|r| format!(" — {}% flip rate", (r * 100.0).round() as u32)).unwrap_or_default();
+            format!("   {} > {}{}", f.file_path.as_deref().unwrap_or("-"), f.name, rate)
+        });
+        lines.push(format!("{}  {}", line, format!("(failed, source: {})", f.verdict().source).dimmed()));
+    }
+    lines.extend(others.iter().take(5).map(|t| flaky_line(t)));
+    if others.len() > 5 {
+        lines.push(format!("   ... and {} more", others.len() - 5));
+    }
+    lines
+}
+
+/// Print the Flaky section (used by `gaffer test` output).
+pub fn print_flaky(history: &[FlakyTestResult], failing: &[&ClassifiedFailure]) {
+    for line in flaky_lines(history, failing) {
+        eprintln!("{}", line);
+    }
 }
 
 /// Print failure cluster information.
@@ -217,7 +222,9 @@ pub fn print_flaky_list(flaky: &[FlakyTestResult]) {
     }
 
     eprintln!("{}", format!("Flaky: {}", plural(flaky.len(), "test")).yellow());
-    print_flaky_entries(flaky, None, true);
+    for t in flaky {
+        eprintln!("{}, score: {:.2}", flaky_line(t), t.composite_score);
+    }
 }
 
 /// Print duration analysis (for `gaffer query slowest`).
@@ -437,7 +444,8 @@ pub fn print_coverage_delta(delta: &CoverageDelta) {
     }
 }
 
-/// Print classified failures grouped by classification type.
+/// Print classified failures grouped by classification type. Flaky failures
+/// print in the Flaky section (`print_flaky`) instead.
 pub fn print_classification(classification: &ClassificationResult) {
     if classification.classified_failures.is_empty() {
         return;
@@ -448,9 +456,6 @@ pub fn print_classification(classification: &ClassificationResult) {
         .collect();
     let pre_existing: Vec<_> = classification.classified_failures.iter()
         .filter(|f| f.classification == FailureClassification::PreExisting)
-        .collect();
-    let flaky: Vec<_> = classification.classified_failures.iter()
-        .filter(|f| f.classification == FailureClassification::Flaky)
         .collect();
     let unknown: Vec<_> = classification.classified_failures.iter()
         .filter(|f| f.classification == FailureClassification::Unknown)
@@ -466,13 +471,6 @@ pub fn print_classification(classification: &ClassificationResult) {
     if !pre_existing.is_empty() {
         eprintln!("{}", format!("Pre-existing: {}", pre_existing.len()).dimmed());
         for f in &pre_existing {
-            eprintln!("{}", classified_line(f));
-        }
-    }
-
-    if !flaky.is_empty() {
-        eprintln!("{}", format!("Flaky: {}", flaky.len()).yellow());
-        for f in &flaky {
             eprintln!("{}", classified_line(f));
         }
     }
@@ -568,8 +566,12 @@ pub fn print_report(report: &RunReport, failures: &[&TestEvent], context_files: 
         print_health(health, report.intelligence.as_ref());
     }
 
+    let flaky_failures: Vec<_> = classification.classified_failures.iter()
+        .filter(|f| f.classification == FailureClassification::Flaky)
+        .collect();
+    print_flaky(report.intelligence.as_ref().map_or(&[], |i| &i.flaky_tests[..]), &flaky_failures);
+
     if let Some(intel) = &report.intelligence {
-        print_flaky(intel);
         print_clusters(intel);
     }
 
@@ -590,5 +592,71 @@ pub fn print_report(report: &RunReport, failures: &[&TestEvent], context_files: 
 
     if let Some(sync) = sync_result {
         print_sync(sync);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history(file: &str, name: &str, flips: u32) -> FlakyTestResult {
+        FlakyTestResult {
+            test_name: name.into(),
+            file_path: file.into(),
+            flip_rate: f64::from(flips) / 10.0,
+            flip_count: flips,
+            total_runs: 10,
+            composite_score: 0.0,
+            last_flipped_at: None,
+        }
+    }
+
+    fn flaky_failure(file: &str, name: &str, flip_rate: Option<f64>, server: bool) -> ClassifiedFailure {
+        ClassifiedFailure {
+            name: name.into(),
+            file_path: Some(file.into()),
+            error: None,
+            duration_ms: 1.0,
+            classification: FailureClassification::Flaky,
+            flip_rate,
+            server_verdict: server.then(|| gaffer_core::types::Verdict {
+                label: "flaky".into(),
+                source: "server".into(),
+                failing_since: None,
+                computed_at: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn flaky_lines_list_a_failing_flaky_test_once() {
+        colored::control::set_override(false);
+        let history = [history("a.ts", "login", 4), history("b.ts", "timeout", 2)];
+        let failing = flaky_failure("a.ts", "login", Some(0.4), false);
+        let server_only = flaky_failure("c.ts", "retry", None, true);
+
+        let lines = flaky_lines(&history, &[&failing, &server_only]);
+
+        assert_eq!(
+            lines,
+            [
+                "Flaky: 3 tests",
+                "   a.ts > login — 40% flip rate (4/10 runs)  (failed, source: local)",
+                "   c.ts > retry  (failed, source: server)",
+                "   b.ts > timeout — 20% flip rate (2/10 runs)",
+            ]
+        );
+    }
+
+    #[test]
+    fn flaky_lines_cap_history_only_tests_at_five() {
+        colored::control::set_override(false);
+        let history: Vec<_> = (0..7).map(|i| history("a.ts", &format!("t{i}"), 1)).collect();
+
+        let lines = flaky_lines(&history, &[]);
+
+        assert_eq!(lines.len(), 7);
+        assert_eq!(lines[0], "Flaky: 7 tests");
+        assert_eq!(lines[6], "   ... and 2 more");
     }
 }
