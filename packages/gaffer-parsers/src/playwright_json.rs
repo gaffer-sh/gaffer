@@ -47,6 +47,13 @@ impl Parser for PlaywrightJsonParser {
             collect_test_cases(suite, &[], multi_project, &mut test_cases);
         }
 
+        // A global setup, file load or worker teardown error fails the run outside any test, and
+        // Playwright puts it only in errors[], so record each as a failed case (GAF-740).
+        let global_failures = report.errors.len();
+        test_cases.extend(report.errors.iter().enumerate().map(|(i, error)| {
+            global_error_case(i, error, &report.config.root_dir)
+        }));
+
         let project_names: Vec<String> = report.config.projects
             .iter()
             .filter(|p| !p.name.is_empty())
@@ -55,15 +62,15 @@ impl Parser for PlaywrightJsonParser {
 
         let summary = Summary {
             passed: report.stats.expected,
-            failed: report.stats.unexpected,
+            failed: report.stats.unexpected + global_failures,
             skipped: report.stats.skipped,
             flaky: report.stats.flaky,
-            total: report.stats.expected + report.stats.unexpected + report.stats.flaky + report.stats.skipped,
+            total: report.stats.expected + report.stats.unexpected + report.stats.flaky + report.stats.skipped + global_failures,
             duration_ms: Some(report.stats.duration.max(0.0).round() as u64),
         };
 
         let mut metadata = serde_json::json!({
-            "ok": report.stats.unexpected == 0,
+            "ok": summary.failed == 0,
             "startTime": report.stats.start_time,
         });
 
@@ -104,6 +111,49 @@ fn pick_git_commit(metadata: &serde_json::Value) -> Option<serde_json::Value> {
         .filter_map(|key| commit.get(*key).map(|v| (key.to_string(), v.clone())))
         .collect();
     (!picked.is_empty()).then_some(serde_json::Value::Object(picked))
+}
+
+/// One failed case for a top-level error, named after the file it points at (relative to the
+/// report's rootDir, as Playwright writes spec files), or "Global error" when it has no location.
+fn global_error_case(index: usize, error: &PlaywrightErrorMessage, root_dir: &str) -> TestCase {
+    let location = error.location.as_ref().filter(|l| !l.file.is_empty());
+    let file = location.map(|l| relative_path(root_dir, &l.file));
+    let name = file.clone().unwrap_or_else(|| "Global error".to_string());
+    TestCase {
+        id: format!("global-error-{}", index + 1),
+        name: name.clone(),
+        full_name: name,
+        suite: None,
+        status: TestStatus::Failed,
+        duration_ms: None,
+        error_message: Some(error.message.clone()),
+        error_stack: error.stack.clone(),
+        file_path: file,
+        line: location.and_then(|l| l.line),
+        retry_attempt: None,
+        started_at: None,
+        worker_index: None,
+        variant: None,
+        attachments: Vec::new(),
+    }
+}
+
+/// `file` relative to `root`, with `..` segments as Node's `path.relative` gives. A file that
+/// shares no leading segment with `root` (another drive, or no rootDir) is returned as is.
+fn relative_path(root: &str, file: &str) -> String {
+    let file = file.replace('\\', "/");
+    let root = root.replace('\\', "/");
+    let root_parts: Vec<&str> = root.split('/').filter(|s| !s.is_empty()).collect();
+    let file_parts: Vec<&str> = file.split('/').filter(|s| !s.is_empty()).collect();
+    // A Windows drive letter (`C:` vs `c:`) matches in either case.
+    let same = |a: &&str, b: &&str| a == b || (a.ends_with(':') && a.eq_ignore_ascii_case(b));
+    let common = root_parts.iter().zip(&file_parts).take_while(|(a, b)| same(a, b)).count();
+    if common == 0 {
+        return file;
+    }
+    let mut parts = vec![".."; root_parts.len() - common];
+    parts.extend(&file_parts[common..]);
+    parts.join("/")
 }
 
 fn collect_test_cases(
@@ -259,6 +309,8 @@ struct PlaywrightJsonReport {
 struct PlaywrightConfig {
     projects: Vec<ProjectConfig>,
     #[serde(default)]
+    root_dir: String,
+    #[serde(default)]
     metadata: Option<serde_json::Value>,
 }
 
@@ -347,6 +399,17 @@ struct PlaywrightErrorMessage {
     message: String,
     #[serde(default)]
     stack: Option<String>,
+    #[serde(default)]
+    location: Option<PlaywrightLocation>,
+}
+
+/// Lenient: this also sits on every per-test error, which must never fail a parse.
+#[derive(Deserialize)]
+struct PlaywrightLocation {
+    #[serde(default)]
+    file: String,
+    #[serde(default)]
+    line: Option<u64>,
 }
 
 #[derive(Deserialize)]

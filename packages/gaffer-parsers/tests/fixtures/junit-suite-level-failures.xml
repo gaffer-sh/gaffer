@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="suite-level failures" tests="5" failures="3" errors="2">
+    <testsuite name="tests/setup.test.ts" tests="0" failures="0" errors="1" time="0.012">
+        <properties>
+            <property name="ci" value="true"/>
+        </properties>
+        <error message="Cannot find module './db'" type="Error">Error: Cannot find module './db'
+    at tests/setup.test.ts:1:1</error>
+        <system-out>loading tests/setup.test.ts</system-out>
+    </testsuite>
+    <testsuite name="com.example.LoginTest" tests="2" failures="1" errors="1" time="0.5">
+        <testcase classname="com.example.LoginTest" name="logs in" time="0.2"/>
+        <testcase classname="com.example.LoginTest" name="rejects a bad password" time="0.3">
+            <failure message="expected 401 but was 200" type="AssertionError">at LoginTest.java:42</failure>
+        </testcase>
+        <failure message="tearDownClass failed: server still running" type="IllegalStateException"/>
+        <system-err>server log</system-err>
+    </testsuite>
+    <testsuite name="integration" tests="2" failures="1" errors="0" time="1.0">
+        <testsuite name="integration.db" tests="1" failures="0" errors="1" time="0.4">
+            <testcase classname="integration.db" name="connects" time="0.4"/>
+            <error message="migration lock held"/>
+        </testsuite>
+        <testcase classname="integration" name="starts" time="0.6"/>
+        <failure type="TimeoutError">afterAll hook timed out</failure>
+        <error message="worker crashed">Worker exited with code 1</error>
+    </testsuite>
+</testsuites>

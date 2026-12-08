@@ -1087,6 +1087,18 @@ mod tests {
     }
 
     #[test]
+    fn query_flaky_returns_the_stored_file_path() {
+        let (core, _dir) = test_core();
+        for s in [status::PASSED, status::FAILED] {
+            classify_run(&core, "main", "abc123", false, &[("src/login.test.ts", "login", s)]);
+        }
+
+        let flaky = core.query_flaky().unwrap();
+        assert_eq!(flaky.len(), 1);
+        assert_eq!(flaky[0].file_path, "src/login.test.ts");
+    }
+
+    #[test]
     fn query_slowest_returns_analysis() {
         let (core, _dir) = test_core();
 

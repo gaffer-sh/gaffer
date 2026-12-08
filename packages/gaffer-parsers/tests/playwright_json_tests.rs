@@ -773,3 +773,94 @@ fn test_playwright_omits_attachments_when_there_are_none() {
         assert!(tc.get("attachments").is_none());
     }
 }
+
+// ============================================================================
+// GAF-740: top-level errors[] (global setup, a file that fails to load, a worker
+// teardown) are failures. Real Playwright 1.57.0 `--reporter=json` output. Playwright
+// reports an error either on a test or in errors[], never both, so nothing counts twice.
+// ============================================================================
+
+fn failed_cases(report: &serde_json::Value) -> Vec<serde_json::Value> {
+    report["data"]["testCases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|tc| tc["status"] == "failed")
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn test_global_setup_error_is_a_failure() {
+    let report = parse_via_registry(&load_fixture("playwright-json-global-setup-error.json"), "results.json");
+    let summary = &report["data"]["summary"];
+    assert_eq!(summary["failed"], 1);
+    assert_eq!(summary["total"], 1);
+    assert_eq!(report["data"]["metadata"]["ok"], false);
+
+    let failed = failed_cases(&report);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["name"], "../global-setup.ts");
+    assert_eq!(failed[0]["filePath"], "../global-setup.ts");
+    assert_eq!(failed[0]["line"], 2);
+    assert_eq!(failed[0]["errorMessage"], "Error: database seed failed: connection refused");
+    assert!(failed[0]["errorStack"].as_str().unwrap().contains("at globalSetup"));
+}
+
+#[test]
+fn test_file_load_error_is_a_failure() {
+    let report = parse_via_registry(&load_fixture("playwright-json-load-error.json"), "results.json");
+    assert_eq!(report["data"]["summary"]["failed"], 1);
+    let failed = failed_cases(&report);
+    assert_eq!(failed[0]["name"], "import-error.spec.ts");
+    assert!(failed[0]["errorMessage"].as_str().unwrap().contains("Cannot find module './does-not-exist'"));
+}
+
+#[test]
+fn test_teardown_error_adds_to_test_failures_without_double_counting() {
+    // hook.spec.ts: beforeAll throws, Playwright marks the test unexpected and leaves errors[]
+    // alone. teardown.spec.ts: a worker fixture throws after its test passed, only in errors[].
+    let report = parse_via_registry(&load_fixture("playwright-json-teardown-error.json"), "results.json");
+    let summary = &report["data"]["summary"];
+    assert_eq!(summary["passed"], 2);
+    assert_eq!(summary["failed"], 2);
+    assert_eq!(summary["skipped"], 1);
+    assert_eq!(summary["total"], 5);
+    assert_eq!(failed_cases(&report).len(), 2);
+    let teardown = failed_cases(&report).into_iter().find(|tc| tc["name"] == "teardown.spec.ts").unwrap();
+    assert!(teardown["errorMessage"].as_str().unwrap().starts_with("Error: server did not shut down"));
+    assert_eq!(report["data"]["metadata"]["globalErrors"]["count"], 1);
+}
+
+#[test]
+fn test_global_error_without_location_gets_a_fixed_name() {
+    let json = r#"{
+        "config": { "projects": [{ "id": "", "name": "" }] },
+        "suites": [],
+        "errors": [{ "message": "Timed out waiting 60s for the global setup to run" }],
+        "stats": { "startTime": "2026-01-01T00:00:00Z", "duration": 0, "expected": 0, "unexpected": 0, "flaky": 0, "skipped": 0 }
+    }"#;
+    let report = parse_via_registry(json, "results.json");
+    let failed = failed_cases(&report);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["name"], "Global error");
+    assert!(failed[0]["filePath"].is_null());
+}
+
+fn global_error_name(root_dir: &str, file: &str) -> serde_json::Value {
+    let json = serde_json::json!({
+        "config": { "rootDir": root_dir, "projects": [{ "id": "", "name": "" }] },
+        "suites": [],
+        "errors": [{ "message": "boom", "location": { "file": file, "line": 1, "column": 1 } }],
+        "stats": { "startTime": "2026-01-01T00:00:00Z", "duration": 0, "expected": 0, "unexpected": 0, "flaky": 0, "skipped": 0 }
+    });
+    let report = parse_via_registry(&json.to_string(), "results.json");
+    failed_cases(&report)[0]["name"].clone()
+}
+
+#[test]
+fn test_global_error_path_is_relative_on_windows_reports() {
+    assert_eq!(global_error_name(r"C:\proj\tests", r"C:\proj\tests\setup\global-setup.ts"), "setup/global-setup.ts");
+    assert_eq!(global_error_name(r"C:\proj\tests", r"c:\proj\global-setup.ts"), "../global-setup.ts");
+    assert_eq!(global_error_name(r"C:\proj\tests", r"D:\other\global-setup.ts"), "D:/other/global-setup.ts");
+}

@@ -93,13 +93,30 @@ pub fn print_health(health: &HealthScore, intelligence: Option<&TestIntelligence
     }
 }
 
-/// `   <file> > <name> — <pct>% flip rate (<flips>/<runs> runs)`.
+/// Why a test that never switched between pass and fail is still flaky (`intel::flaky`).
+const DIFFERENT_ERRORS: &str = "failed with different errors on the same commit";
+
+/// `   <file> > <name>: switched between pass and fail <flips> times in <runs> runs`.
+/// A switch is counted only between back-to-back runs of the same clean commit.
 fn flaky_line(t: &FlakyTestResult) -> String {
-    let pct = (t.flip_rate * 100.0).round().max(0.0) as u32;
-    format!(
-        "   {} > {} — {}% flip rate ({}/{} runs)",
-        t.file_path, t.test_name, pct, t.flip_count, t.total_runs
-    )
+    let reason = if t.flip_count == 0 {
+        DIFFERENT_ERRORS.to_string()
+    } else {
+        format!(
+            "switched between pass and fail {} in {}",
+            plural(t.flip_count as usize, "time"),
+            plural(t.total_runs as usize, "run")
+        )
+    };
+    format!("   {} > {}: {}", t.file_path, t.test_name, reason)
+}
+
+/// `flip_rate` in words: switches over reruns of a commit that had an earlier run.
+fn flip_rate_words(rate: f64) -> String {
+    if rate <= 0.0 {
+        return DIFFERENT_ERRORS.to_string();
+    }
+    format!("switched between pass and fail in {}% of reruns on the same commit", (rate * 100.0).round() as u32)
 }
 
 /// The one Flaky section of `gaffer test` (GAF-316): this run's failures labeled
@@ -116,7 +133,7 @@ fn flaky_lines(history: &[FlakyTestResult], failing: &[&ClassifiedFailure]) -> V
     let mut lines = vec![format!("Flaky: {}", plural(failing.len() + others.len(), "test")).yellow().to_string()];
     for f in failing {
         let line = history.iter().find(|t| same(f, t)).map(flaky_line).unwrap_or_else(|| {
-            let rate = f.flip_rate.map(|r| format!(" — {}% flip rate", (r * 100.0).round() as u32)).unwrap_or_default();
+            let rate = f.flip_rate.map(|r| format!(": {}", flip_rate_words(r))).unwrap_or_default();
             format!("   {} > {}{}", f.file_path.as_deref().unwrap_or("-"), f.name, rate)
         });
         lines.push(format!("{}  {}", line, format!("(failed, source: {})", f.verdict().source).dimmed()));
@@ -492,7 +509,7 @@ fn classified_line(f: &ClassifiedFailure) -> String {
     let verdict = f.verdict();
     let mut details = Vec::new();
     if let Some(rate) = f.flip_rate {
-        details.push(format!("{}% flip rate", (rate * 100.0).round() as u32));
+        details.push(flip_rate_words(rate));
     }
     if let Some(since) = &verdict.failing_since {
         details.push(format!("failing on main since {}", since.commit_sha.chars().take(7).collect::<String>()));
@@ -670,9 +687,9 @@ mod tests {
             lines,
             [
                 "Flaky: 3 tests",
-                "   a.ts > login — 40% flip rate (4/10 runs)  (failed, source: local)",
+                "   a.ts > login: switched between pass and fail 4 times in 10 runs  (failed, source: local)",
                 "   c.ts > retry  (failed, source: server)",
-                "   b.ts > timeout — 20% flip rate (2/10 runs)",
+                "   b.ts > timeout: switched between pass and fail 2 times in 10 runs",
             ]
         );
     }
@@ -687,5 +704,41 @@ mod tests {
         assert_eq!(lines.len(), 7);
         assert_eq!(lines[0], "Flaky: 7 tests");
         assert_eq!(lines[6], "   ... and 2 more");
+    }
+
+    #[test]
+    fn flaky_lines_word_a_rate_without_history() {
+        colored::control::set_override(false);
+        let failing = flaky_failure("a.ts", "login", Some(0.4), false);
+
+        let lines = flaky_lines(&[], &[&failing]);
+
+        assert_eq!(
+            lines[1],
+            "   a.ts > login: switched between pass and fail in 40% of reruns on the same commit  (failed, source: local)"
+        );
+    }
+
+    #[test]
+    fn flaky_lines_name_different_errors_when_a_test_never_flipped() {
+        colored::control::set_override(false);
+        let history = [history("a.ts", "login", 0)];
+
+        let lines = flaky_lines(&history, &[]);
+
+        assert_eq!(lines[1], "   a.ts > login: failed with different errors on the same commit");
+    }
+
+    #[test]
+    fn flaky_lines_name_different_errors_for_a_zero_rate_without_history() {
+        colored::control::set_override(false);
+        let failing = flaky_failure("a.ts", "login", Some(0.0), false);
+
+        let lines = flaky_lines(&[], &[&failing]);
+
+        assert_eq!(
+            lines[1],
+            "   a.ts > login: failed with different errors on the same commit  (failed, source: local)"
+        );
     }
 }

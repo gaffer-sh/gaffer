@@ -48,9 +48,12 @@ impl Parser for JUnitParser {
 struct SuiteContext {
     name: String,
     file: Option<String>,
+    /// A `<failure>`/`<error>` written directly under the suite (GAF-739).
+    failure: Option<TestcaseContext>,
 }
 
 /// Context accumulated while inside a `<testcase>` element.
+#[derive(Default)]
 struct TestcaseContext {
     name: String,
     /// The testcase's own `classname` attribute, never the suite-name fallback.
@@ -126,6 +129,25 @@ fn file_path_from_suite_name(name: &str) -> Option<String> {
     let (stem, ext) = file_name.rsplit_once('.')?;
     let ext = ext.to_ascii_lowercase();
     (!stem.is_empty() && TEST_SOURCE_EXTENSIONS.contains(&ext.as_str())).then_some(path)
+}
+
+/// Where a `<failure>`/`<error>` belongs: the open testcase, or else the innermost suite,
+/// recorded as one failed case named after the suite, as GAF-600 records a file that failed
+/// outside its tests. `None` only outside any suite.
+fn failure_target<'a>(
+    testcase: &'a mut Option<TestcaseContext>,
+    suites: &'a mut [SuiteContext],
+) -> Option<&'a mut TestcaseContext> {
+    if testcase.is_some() {
+        return testcase.as_mut();
+    }
+    let suite = suites.last_mut()?;
+    let name = suite.name.clone();
+    Some(suite.failure.get_or_insert_with(|| TestcaseContext {
+        name: name.clone(),
+        suite_name: name,
+        ..Default::default()
+    }))
 }
 
 fn finalize_testcase(ctx: TestcaseContext, id: usize, suite_file: Option<&str>) -> TestCase {
@@ -247,6 +269,7 @@ pub fn parse_junit(input: &str) -> Result<ParsedReport, String> {
                             name: get_attr(e, b"name")
                                 .unwrap_or_else(|| "Unknown Suite".to_string()),
                             file: get_attr(e, b"file"),
+                            failure: None,
                         });
                     }
                     b"testcase" => {
@@ -276,7 +299,7 @@ pub fn parse_junit(input: &str) -> Result<ParsedReport, String> {
                         });
                     }
                     b"failure" => {
-                        if let Some(ref mut tc) = current_testcase {
+                        if let Some(tc) = failure_target(&mut current_testcase, &mut suite_stack) {
                             if !tc.has_failure {
                                 tc.has_failure = true;
                                 tc.failure_message = get_attr(e, b"message");
@@ -286,7 +309,7 @@ pub fn parse_junit(input: &str) -> Result<ParsedReport, String> {
                         }
                     }
                     b"error" => {
-                        if let Some(ref mut tc) = current_testcase {
+                        if let Some(tc) = failure_target(&mut current_testcase, &mut suite_stack) {
                             if !tc.has_error {
                                 tc.has_error = true;
                                 tc.error_message = get_attr(e, b"message");
@@ -348,7 +371,7 @@ pub fn parse_junit(input: &str) -> Result<ParsedReport, String> {
                         }
                     }
                     b"failure" => {
-                        if let Some(ref mut tc) = current_testcase {
+                        if let Some(tc) = failure_target(&mut current_testcase, &mut suite_stack) {
                             if !tc.has_failure {
                                 tc.has_failure = true;
                                 tc.failure_message = get_attr(e, b"message");
@@ -356,7 +379,7 @@ pub fn parse_junit(input: &str) -> Result<ParsedReport, String> {
                         }
                     }
                     b"error" => {
-                        if let Some(ref mut tc) = current_testcase {
+                        if let Some(tc) = failure_target(&mut current_testcase, &mut suite_stack) {
                             if !tc.has_error {
                                 tc.has_error = true;
                                 tc.error_message = get_attr(e, b"message");
@@ -371,7 +394,10 @@ pub fn parse_junit(input: &str) -> Result<ParsedReport, String> {
                 match local.as_slice() {
                     b"testsuites" => {}
                     b"testsuite" => {
-                        suite_stack.pop();
+                        if let Some(SuiteContext { failure: Some(ctx), file, .. }) = suite_stack.pop() {
+                            id_counter += 1;
+                            test_cases.push(finalize_testcase(ctx, id_counter, file.as_deref()));
+                        }
                         suite_depth = suite_depth.saturating_sub(1);
                     }
                     b"testcase" => {
@@ -385,7 +411,7 @@ pub fn parse_junit(input: &str) -> Result<ParsedReport, String> {
                     }
                     b"failure"
                         if inside_element == InsideElement::Failure => {
-                            if let Some(ref mut tc) = current_testcase {
+                            if let Some(tc) = failure_target(&mut current_testcase, &mut suite_stack) {
                                 assign_element_body(
                                     &tc.text_buf,
                                     &mut tc.failure_message,
@@ -396,7 +422,7 @@ pub fn parse_junit(input: &str) -> Result<ParsedReport, String> {
                         }
                     b"error"
                         if inside_element == InsideElement::Error => {
-                            if let Some(ref mut tc) = current_testcase {
+                            if let Some(tc) = failure_target(&mut current_testcase, &mut suite_stack) {
                                 assign_element_body(
                                     &tc.text_buf,
                                     &mut tc.error_message,
@@ -410,7 +436,7 @@ pub fn parse_junit(input: &str) -> Result<ParsedReport, String> {
             }
             Ok(Event::Text(ref e))
                 if inside_element != InsideElement::None => {
-                    if let Some(ref mut tc) = current_testcase {
+                    if let Some(tc) = failure_target(&mut current_testcase, &mut suite_stack) {
                         if let Ok(text) = e.unescape() {
                             tc.text_buf.push_str(&text);
                         }
@@ -418,7 +444,7 @@ pub fn parse_junit(input: &str) -> Result<ParsedReport, String> {
                 }
             Ok(Event::CData(ref e))
                 if inside_element != InsideElement::None => {
-                    if let Some(ref mut tc) = current_testcase {
+                    if let Some(tc) = failure_target(&mut current_testcase, &mut suite_stack) {
                         if let Ok(text) = std::str::from_utf8(e.as_ref()) {
                             tc.text_buf.push_str(text);
                         }

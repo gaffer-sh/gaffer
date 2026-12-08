@@ -1,0 +1,73 @@
+{
+  "config": {
+    "configFile": "/home/runner/work/app/app/playwright.config.ts",
+    "rootDir": "/home/runner/work/app/app/tests",
+    "forbidOnly": false,
+    "fullyParallel": false,
+    "globalSetup": "/home/runner/work/app/app/global-setup.ts",
+    "globalTeardown": null,
+    "globalTimeout": 0,
+    "grep": {},
+    "grepInvert": null,
+    "maxFailures": 0,
+    "metadata": {},
+    "preserveOutput": "always",
+    "reporter": [
+      [
+        "json",
+        {
+          "outputFile": "report.json"
+        }
+      ]
+    ],
+    "reportSlowTests": {
+      "max": 5,
+      "threshold": 300000
+    },
+    "quiet": false,
+    "projects": [
+      {
+        "outputDir": "/home/runner/work/app/app/test-results",
+        "repeatEach": 1,
+        "retries": 0,
+        "metadata": {},
+        "id": "",
+        "name": "",
+        "testDir": "/home/runner/work/app/app/tests",
+        "testIgnore": [],
+        "testMatch": [
+          "**/*.@(spec|test).?(c|m)[jt]s?(x)"
+        ],
+        "timeout": 30000
+      }
+    ],
+    "shard": null,
+    "tags": [],
+    "updateSnapshots": "missing",
+    "updateSourceMethod": "patch",
+    "version": "1.57.0",
+    "workers": 6,
+    "webServer": null
+  },
+  "suites": [],
+  "errors": [
+    {
+      "message": "Error: database seed failed: connection refused",
+      "stack": "Error: database seed failed: connection refused\n    at globalSetup (/home/runner/work/app/app/global-setup.ts:2:9)",
+      "location": {
+        "file": "/home/runner/work/app/app/global-setup.ts",
+        "column": 9,
+        "line": 2
+      },
+      "snippet": "\u001b[90m   at \u001b[39m../global-setup.ts:2\n\n  1 | export default async function globalSetup() {\n> 2 |   throw new Error('database seed failed: connection refused')\n    |         ^\n  3 | }\n  4 |"
+    }
+  ],
+  "stats": {
+    "startTime": "2026-12-08T19:04:16.642Z",
+    "duration": 7.539999999999964,
+    "expected": 0,
+    "skipped": 0,
+    "unexpected": 0,
+    "flaky": 0
+  }
+}

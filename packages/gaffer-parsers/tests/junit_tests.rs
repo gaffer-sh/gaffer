@@ -659,3 +659,51 @@ fn test_vitest_junit_setup_failures_are_failures() {
     assert_eq!(hook["status"], "failed");
     assert_eq!(hook["errorMessage"], "database not ready");
 }
+
+// GAF-739: a <failure> or <error> written directly under <testsuite> (a class or file setup or
+// teardown failure) becomes one failed case named after the suite, as GAF-600 records a Vitest
+// file that failed outside its tests. Covers both element forms, both tags, nested suites and
+// suites that also hold ordinary testcases.
+#[test]
+fn test_suite_level_failures_are_failures() {
+    let report = parse_and_check(&load_fixture("junit-suite-level-failures.xml"));
+    assert_eq!(report["summary"]["failed"], 5);
+    assert_eq!(report["summary"]["passed"], 3);
+    assert_eq!(report["summary"]["total"], 8);
+}
+
+#[test]
+fn test_suite_level_error_carries_message_and_body() {
+    let report = parse_and_check(&load_fixture("junit-suite-level-failures.xml"));
+    let setup = find_test(&report, "tests/setup.test.ts");
+    assert_eq!(setup["status"], "failed");
+    assert_eq!(setup["fullName"], "tests/setup.test.ts");
+    assert_eq!(setup["filePath"], "tests/setup.test.ts");
+    assert_eq!(setup["errorMessage"], "Cannot find module './db'");
+    assert!(setup["errorStack"].as_str().unwrap().contains("tests/setup.test.ts:1:1"));
+
+    let nested = find_test(&report, "integration.db");
+    assert_eq!(nested["status"], "failed");
+    assert_eq!(nested["errorMessage"], "migration lock held");
+}
+
+#[test]
+fn test_suite_level_failure_beside_testcases_adds_one_case() {
+    let report = parse_and_check(&load_fixture("junit-suite-level-failures.xml"));
+    let cases = report["testCases"].as_array().unwrap();
+    let named = |name: &str| cases.iter().filter(|tc| tc["name"] == name).count();
+    assert_eq!(named("com.example.LoginTest"), 1);
+    assert_eq!(named("integration"), 1);
+
+    let login = find_test(&report, "com.example.LoginTest");
+    assert_eq!(login["errorMessage"], "tearDownClass failed: server still running");
+    assert_eq!(find_test(&report, "logs in")["status"], "passed");
+    let inner = find_test(&report, "rejects a bad password");
+    assert_eq!(inner["status"], "failed");
+    assert_eq!(inner["errorMessage"], "expected 401 but was 200");
+
+    // Both tags under one suite: the error wins, as it does inside a testcase.
+    let both = find_test(&report, "integration");
+    assert_eq!(both["errorMessage"], "worker crashed");
+    assert_eq!(both["errorStack"], "Worker exited with code 1");
+}

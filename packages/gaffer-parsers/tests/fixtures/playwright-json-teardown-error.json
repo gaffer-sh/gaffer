@@ -1,0 +1,262 @@
+{
+  "config": {
+    "configFile": "/home/runner/work/app/app/playwright.config.ts",
+    "rootDir": "/home/runner/work/app/app/tests",
+    "forbidOnly": false,
+    "fullyParallel": false,
+    "globalSetup": null,
+    "globalTeardown": null,
+    "globalTimeout": 0,
+    "grep": {},
+    "grepInvert": null,
+    "maxFailures": 0,
+    "metadata": {
+      "actualWorkers": 3
+    },
+    "preserveOutput": "always",
+    "reporter": [
+      [
+        "json",
+        {
+          "outputFile": "report.json"
+        }
+      ]
+    ],
+    "reportSlowTests": {
+      "max": 5,
+      "threshold": 300000
+    },
+    "quiet": false,
+    "projects": [
+      {
+        "outputDir": "/home/runner/work/app/app/test-results",
+        "repeatEach": 1,
+        "retries": 0,
+        "metadata": {
+          "actualWorkers": 3
+        },
+        "id": "",
+        "name": "",
+        "testDir": "/home/runner/work/app/app/tests",
+        "testIgnore": [],
+        "testMatch": [
+          "**/*.@(spec|test).?(c|m)[jt]s?(x)"
+        ],
+        "timeout": 30000
+      }
+    ],
+    "shard": null,
+    "tags": [],
+    "updateSnapshots": "missing",
+    "updateSourceMethod": "patch",
+    "version": "1.57.0",
+    "workers": 6,
+    "webServer": null
+  },
+  "suites": [
+    {
+      "title": "hook.spec.ts",
+      "file": "hook.spec.ts",
+      "column": 0,
+      "line": 0,
+      "specs": [
+        {
+          "title": "first",
+          "ok": false,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "",
+              "projectName": "",
+              "results": [
+                {
+                  "workerIndex": 0,
+                  "parallelIndex": 0,
+                  "status": "failed",
+                  "duration": 0,
+                  "error": {
+                    "message": "Error: beforeAll exploded",
+                    "stack": "Error: beforeAll exploded\n    at /home/runner/work/app/app/tests/hook.spec.ts:2:30",
+                    "location": {
+                      "file": "/home/runner/work/app/app/tests/hook.spec.ts",
+                      "column": 30,
+                      "line": 2
+                    },
+                    "snippet": "  1 | import { test } from '@playwright/test'\n> 2 | test.beforeAll(() => { throw new Error('beforeAll exploded') })\n    |                              ^\n  3 | test('first', () => {})\n  4 | test('second', () => {})\n  5 |"
+                  },
+                  "errors": [
+                    {
+                      "location": {
+                        "file": "/home/runner/work/app/app/tests/hook.spec.ts",
+                        "column": 30,
+                        "line": 2
+                      },
+                      "message": "Error: beforeAll exploded\n\n  1 | import { test } from '@playwright/test'\n> 2 | test.beforeAll(() => { throw new Error('beforeAll exploded') })\n    |                              ^\n  3 | test('first', () => {})\n  4 | test('second', () => {})\n  5 |\n    at /home/runner/work/app/app/tests/hook.spec.ts:2:30"
+                    }
+                  ],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-08T19:04:25.057Z",
+                  "annotations": [],
+                  "attachments": [],
+                  "errorLocation": {
+                    "file": "/home/runner/work/app/app/tests/hook.spec.ts",
+                    "column": 30,
+                    "line": 2
+                  }
+                }
+              ],
+              "status": "unexpected"
+            }
+          ],
+          "id": "3787db49bcd2fffd9ac5-366bbb7722dd4804c77d",
+          "file": "hook.spec.ts",
+          "line": 3,
+          "column": 5
+        },
+        {
+          "title": "second",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "",
+              "projectName": "",
+              "results": [
+                {
+                  "workerIndex": -1,
+                  "parallelIndex": -1,
+                  "status": "skipped",
+                  "duration": 0,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-08T19:04:25.072Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "skipped"
+            }
+          ],
+          "id": "3787db49bcd2fffd9ac5-4a0148c55218d5f96964",
+          "file": "hook.spec.ts",
+          "line": 4,
+          "column": 5
+        }
+      ]
+    },
+    {
+      "title": "ok.spec.ts",
+      "file": "ok.spec.ts",
+      "column": 0,
+      "line": 0,
+      "specs": [
+        {
+          "title": "adds",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "",
+              "projectName": "",
+              "results": [
+                {
+                  "workerIndex": 1,
+                  "parallelIndex": 1,
+                  "status": "passed",
+                  "duration": 3,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-08T19:04:25.056Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "5ca6a59d058ab1691d02-a261d78ba0a2833a285d",
+          "file": "ok.spec.ts",
+          "line": 2,
+          "column": 5
+        }
+      ]
+    },
+    {
+      "title": "teardown.spec.ts",
+      "file": "teardown.spec.ts",
+      "column": 0,
+      "line": 0,
+      "specs": [
+        {
+          "title": "uses server",
+          "ok": true,
+          "tags": [],
+          "tests": [
+            {
+              "timeout": 30000,
+              "annotations": [],
+              "expectedStatus": "passed",
+              "projectId": "",
+              "projectName": "",
+              "results": [
+                {
+                  "workerIndex": 2,
+                  "parallelIndex": 2,
+                  "status": "passed",
+                  "duration": 1,
+                  "errors": [],
+                  "stdout": [],
+                  "stderr": [],
+                  "retry": 0,
+                  "startTime": "2026-12-08T19:04:25.057Z",
+                  "annotations": [],
+                  "attachments": []
+                }
+              ],
+              "status": "expected"
+            }
+          ],
+          "id": "dd36bf6daa9dc820b17d-ab77a7596854e69c6fe1",
+          "file": "teardown.spec.ts",
+          "line": 5,
+          "column": 1
+        }
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "message": "Error: server did not shut down\n\n\u001b[31mFailed worker ran 1 test:\u001b[39m\ntests/teardown.spec.ts:5:1 › uses server",
+      "stack": "Error: server did not shut down\n\n\u001b[31mFailed worker ran 1 test:\u001b[39m\ntests/teardown.spec.ts:5:1 › uses server\n    at Object._test.test.extend.server.scope (/home/runner/work/app/app/tests/teardown.spec.ts:3:56)",
+      "location": {
+        "file": "/home/runner/work/app/app/tests/teardown.spec.ts",
+        "column": 56,
+        "line": 3
+      },
+      "snippet": "\u001b[90m   at \u001b[39mteardown.spec.ts:3\n\n  1 | import { test as base } from '@playwright/test'\n  2 | const test = base.extend<{}, { server: string }>({\n> 3 |   server: [async ({}, use) => { await use('up'); throw new Error('server did not shut down') }, { scope: 'worker' }],\n    |                                                        ^\n  4 | })\n  5 | test('uses server', ({ server }) => { if (server !== 'up') throw new Error('no') })\n  6 |"
+    }
+  ],
+  "stats": {
+    "startTime": "2026-12-08T19:04:24.727Z",
+    "duration": 353.40700000000004,
+    "expected": 2,
+    "skipped": 1,
+    "unexpected": 1,
+    "flaky": 0
+  }
+}
