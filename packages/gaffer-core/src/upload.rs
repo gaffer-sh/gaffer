@@ -82,6 +82,10 @@ const MAX_RETRIES: usize = 3;
 /// Initial backoff. Each subsequent retry doubles.
 const RETRY_BASE_DELAY_MS: u64 = 1_000;
 
+/// Wait between asks while the server still receives an earlier attempt of
+/// the same upload (409 `upload_in_progress`, GAF-959).
+const IN_PROGRESS_POLL: Duration = Duration::from_secs(5);
+
 /// Longest name or date tag we send. The server rejects a whole upload over one
 /// oversized tag, so these are truncated rather than passed through.
 const MAX_COMMIT_TAG_BYTES: usize = 256;
@@ -467,6 +471,10 @@ impl UploadError {
     pub fn exit_code(&self) -> i32 {
         match self {
             UploadError::UserError { .. } => 1,
+            UploadError::ServerError {
+                kind: "upload_in_progress",
+                ..
+            } => 2,
             UploadError::ServerError {
                 status: Some(400..=428 | 430..=499),
                 ..
@@ -1005,6 +1013,10 @@ async fn upload_small_bundle<T: for<'de> Deserialize<'de>>(
 ) -> UploadResult<T> {
     let url = format!("{}/api/upload", config.api_url().trim_end_matches('/'));
     let tags_json = config.tags().to_string();
+    // One key for every retry of this POST: a retry after a timeout replays
+    // the upload the server may still be receiving instead of adding another
+    // (GAF-959). Appends are not deduplicated by the server, so they send none.
+    let idempotency_key = session.is_none().then(|| uuid::Uuid::new_v4().to_string());
 
     let send = || async {
         let mut form = multipart::Form::new();
@@ -1037,6 +1049,9 @@ async fn upload_small_bundle<T: for<'de> Deserialize<'de>>(
         if let Some(sid) = session {
             req = req.header(UPLOAD_SESSION_HEADER, sid);
         }
+        if let Some(key) = &idempotency_key {
+            req = req.header("Idempotency-Key", key);
+        }
 
         if config.debug {
             eprintln!("[gaffer] POST {} ({} files)", url, files.len());
@@ -1045,7 +1060,27 @@ async fn upload_small_bundle<T: for<'de> Deserialize<'de>>(
         req.send().await.map_err(reqwest_to_upload_error)
     };
 
-    let resp = send_with_retry(send, config.debug, "POST /api/upload").await?;
+    // Until `--timeout` runs out, wait for an earlier attempt the server is
+    // still receiving: it replays that upload once received, or frees the key
+    // if it failed. Never report success for files that may not have landed.
+    let deadline = Instant::now() + Duration::from_secs(config.timeout_secs);
+    let resp = loop {
+        match send_with_retry(&send, config.debug, "POST /api/upload").await {
+            Err(e)
+                if e.kind() == "upload_in_progress"
+                    && Instant::now() + IN_PROGRESS_POLL < deadline =>
+            {
+                if config.debug {
+                    eprintln!(
+                        "[gaffer] an earlier attempt is still being received; asking again in {}s",
+                        IN_PROGRESS_POLL.as_secs()
+                    );
+                }
+                tokio::time::sleep(IN_PROGRESS_POLL).await;
+            }
+            other => break other?,
+        }
+    };
     parse_json_response(resp).await
 }
 
@@ -1493,6 +1528,8 @@ async fn server_error_from_response(label: &str, resp: Response) -> UploadError 
         "quota_exceeded"
     } else if status == 413 {
         "file_too_large"
+    } else if status == 409 {
+        "upload_in_progress"
     } else {
         "request_rejected"
     };

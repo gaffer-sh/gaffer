@@ -286,6 +286,7 @@ fn suggested_fix(err: &UploadError) -> &'static str {
             "network" => "retry from a host with network access to the dashboard",
             "empty_response" => "check the dashboard for the upload session before retrying — the upload may already have landed",
             "request_rejected" => "fix what the server's message names; retrying the same upload will fail the same way",
+            "upload_in_progress" => "check the dashboard for the upload session before uploading again — an earlier attempt may still land",
             _ => "retry; if it persists, share the JSON error line with support",
         },
         UploadError::Unexpected { .. } => "rerun with --debug and share the full output with support",

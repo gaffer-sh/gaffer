@@ -286,6 +286,95 @@ async fn retries_on_5xx_then_succeeds() {
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
 
+/// GAF-959: the first POST answers after the CLI's timeout, as a slow upload
+/// the Worker is still receiving does. The server keys uploads by
+/// `Idempotency-Key`, as `/api/upload` does, so every retry must carry the
+/// first attempt's key for exactly one upload to result.
+#[tokio::test]
+async fn timed_out_post_retries_with_the_same_idempotency_key() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let report = make_file(&dir, "report.xml", 1024);
+
+    let keys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let keys_clone = keys.clone();
+
+    Mock::given(method("POST"))
+        .and(path("/api/upload"))
+        .respond_with(move |req: &Request| {
+            let key = req
+                .headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let mut seen = keys_clone.lock().unwrap();
+            seen.push(key);
+            let response = ResponseTemplate::new(201).set_body_json(upload_response_body("upl_slow"));
+            if seen.len() == 1 {
+                response.set_delay(Duration::from_secs(3))
+            } else {
+                response
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let mut config = cfg(&server.uri());
+    config.timeout_secs = 1;
+    let outcome = upload::run(&[report], &config).await.unwrap();
+    assert_eq!(outcome.upload_session_id, "upl_slow");
+
+    let keys = keys.lock().unwrap();
+    assert_eq!(keys.len(), 2, "one timed-out attempt, one retry");
+    assert!(!keys[0].is_empty(), "no Idempotency-Key sent");
+    let distinct: std::collections::HashSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), 1, "every attempt is one upload: {keys:?}");
+}
+
+/// GAF-959: while the server still receives the first attempt it answers 409
+/// `upload_in_progress`. The CLI waits and asks again with the same key until
+/// the server replays the upload, instead of failing or re-sending as new.
+#[tokio::test]
+async fn upload_in_progress_waits_for_the_replay() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let report = make_file(&dir, "report.xml", 1024);
+
+    let keys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let keys_clone = keys.clone();
+
+    Mock::given(method("POST"))
+        .and(path("/api/upload"))
+        .respond_with(move |req: &Request| {
+            let key = req
+                .headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let mut seen = keys_clone.lock().unwrap();
+            seen.push(key);
+            if seen.len() == 1 {
+                ResponseTemplate::new(409).set_body_json(json!({
+                    "statusMessage": "An upload with this Idempotency-Key is still being received; retry shortly.",
+                    "data": { "code": "upload_in_progress", "uploadSessionId": "upl_first" }
+                }))
+            } else {
+                ResponseTemplate::new(200).set_body_json(upload_response_body("upl_first"))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let outcome = upload::run(&[report], &cfg(&server.uri())).await.unwrap();
+    assert_eq!(outcome.upload_session_id, "upl_first");
+
+    let keys = keys.lock().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1], "the wait must reuse the key: {keys:?}");
+}
+
 #[tokio::test]
 async fn does_not_retry_on_4xx() {
     let server = MockServer::start().await;
