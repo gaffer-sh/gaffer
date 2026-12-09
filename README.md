@@ -111,14 +111,30 @@ Force-syncs any pending uploads that haven't been sent yet (e.g., if a previous 
 `gaffer init` creates `.gaffer/config.toml` in your project root:
 
 ```toml
-[auth]
+[project]
 token = "gaf_..."
 
-[sync]
-api_url = "https://app.gaffer.sh"
+[test]
+report_patterns = [
+    "**/.gaffer/reports/**/*.xml",
+    "**/junit*.xml",
+    # ...the default patterns
+]
 ```
 
-The token can also be set via `GAFFER_TOKEN` environment variable or `--token` flag.
+`token` is written only if you connect to the cloud during setup. `api_url` is added under `[project]` only when you use a non-default dashboard URL.
+
+Settings resolve in this order, per field:
+
+1. CLI flags (`--token`, `--api-url`, `--report`)
+2. Environment variables: `GAFFER_PROJECT_TOKEN` (older names `GAFFER_UPLOAD_TOKEN` and `GAFFER_TOKEN` still work) and `GAFFER_API_URL`
+3. Project config file
+4. Global config at `$XDG_CONFIG_HOME/gaffer/config.toml` or `~/.config/gaffer/config.toml` (token and API URL only; written by `gaffer init --global`)
+5. Defaults
+
+On GitHub Actions with no token configured, the CLI exchanges the runner's OIDC token instead (needs `permissions: id-token: write`).
+
+To find the project config, gaffer walks up from the current directory like git, checking `.gaffer/config.toml` and then `gaffer.toml` in each directory. The directory where it finds one becomes the project root, so each package in a monorepo can have its own config. `--config <path>` skips the walk.
 
 ## Supported Formats
 
