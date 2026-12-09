@@ -80,6 +80,14 @@ impl GafferCore {
         Ok(())
     }
 
+    /// End a run whose test command was stopped by Ctrl-C or SIGTERM as `Interrupted`.
+    /// A no-op on a run that already ended.
+    pub fn interrupt_run(&self, run_id: &str) -> Result<(), GafferError> {
+        let db = self.lock_db()?;
+        db.interrupt_run(run_id, &chrono::Utc::now().to_rfc3339())?;
+        Ok(())
+    }
+
     /// Update the framework for a run (detected from parsed report files).
     pub fn update_framework(&self, run_id: &str, framework: &str) -> Result<(), GafferError> {
         let db = self.lock_db()?;

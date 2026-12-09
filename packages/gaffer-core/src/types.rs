@@ -61,7 +61,8 @@ pub enum RunStatus {
     Finished,
     /// The test command never ran (spawn failure) or the run could not be finalized.
     Failed,
-    /// The `gaffer` process died mid-run (Ctrl-C, kill); found by a later `start_run`.
+    /// Ctrl-C or SIGTERM stopped the test command, or the `gaffer` process died mid-run
+    /// (kill) and a later `start_run` found it.
     Interrupted,
 }
 

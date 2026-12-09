@@ -291,6 +291,16 @@ impl Database {
         Ok(())
     }
 
+    /// End a still-running run as `Interrupted` (Ctrl-C or SIGTERM stopped the test command).
+    /// A run that already ended keeps its status.
+    pub fn interrupt_run(&self, run_id: &str, finished_at: &str) -> Result<(), rusqlite::Error> {
+        self.conn.execute(
+            "UPDATE test_runs SET status = ?2, finished_at = ?3 WHERE id = ?1 AND status = ?4",
+            params![run_id, RunStatus::Interrupted.as_str(), finished_at, RunStatus::Running.as_str()],
+        )?;
+        Ok(())
+    }
+
     /// Mark runs still `Running` that started before `cutoff` (RFC 3339) as `Interrupted`:
     /// their `gaffer` process was killed before it could end them. Returns how many.
     pub fn interrupt_stale_runs(&self, cutoff: &str) -> Result<usize, rusqlite::Error> {
@@ -1160,6 +1170,23 @@ mod tests {
         let failed = get_run_row(&db, "running");
         assert_eq!(failed.0, "failed");
         assert_eq!(failed.6.as_deref(), Some("2026-02-22T10:02:00Z"));
+        assert_eq!(get_run_row(&db, "done").0, "finished");
+    }
+
+    #[test]
+    fn interrupt_run_ends_a_running_run_and_leaves_a_finished_one() {
+        let (db, _dir) = test_db();
+        db.insert_run("running", &sample_metadata(), "2026-02-22T10:00:00Z").unwrap();
+        db.insert_run("done", &sample_metadata(), "2026-02-22T10:00:00Z").unwrap();
+        let summary = RunSummary { total: 0, passed: 0, failed: 0, skipped: 0, duration: 1.0 };
+        db.finish_run("done", &summary, "2026-02-22T10:01:00Z").unwrap();
+
+        db.interrupt_run("running", "2026-02-22T10:02:00Z").unwrap();
+        db.interrupt_run("done", "2026-02-22T10:02:00Z").unwrap();
+
+        let interrupted = get_run_row(&db, "running");
+        assert_eq!(interrupted.0, "interrupted");
+        assert_eq!(interrupted.6.as_deref(), Some("2026-02-22T10:02:00Z"));
         assert_eq!(get_run_row(&db, "done").0, "finished");
     }
 

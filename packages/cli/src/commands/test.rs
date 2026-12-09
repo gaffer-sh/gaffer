@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gaffer_core::parsers;
@@ -70,9 +72,31 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
     let json_mode = matches!(format, OutputFormat::Json);
     // Linux stamps mtimes from a coarse clock up to one tick behind now(), so a report written at once can predate it.
     let run_start = std::time::SystemTime::now() - std::time::Duration::from_millis(100);
+    // A first signal only waits for the child, so the runner can shut down cleanly; a second
+    // one, or any after the child ended, exits gaffer (the stale-run sweep ends that run).
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let child_done = Arc::new(AtomicBool::new(false));
+    let (flag, done) = (Arc::clone(&interrupted), Arc::clone(&child_done));
+    if let Err(e) = ctrlc::set_handler(move || {
+        if flag.swap(true, Ordering::SeqCst) || done.load(Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+    }) {
+        eprintln!("[gaffer] Warning: could not install the Ctrl-C handler: {}", e);
+    }
     let start = std::time::Instant::now();
-    let exit_code = spawn_child(command, json_mode).inspect_err(|_| fail_run(&core, &run_id))?;
+    let child_result = spawn_child(command, json_mode);
+    child_done.store(true, Ordering::SeqCst);
+    let exit_code = child_result.inspect_err(|_| fail_run(&core, &run_id))?;
     let duration_ms = start.elapsed().as_millis() as f64;
+
+    if interrupted.load(Ordering::SeqCst) && exit_code != 0 {
+        match core.interrupt_run(&run_id) {
+            Ok(()) => eprintln!("[gaffer] Interrupted: run recorded as interrupted"),
+            Err(e) => eprintln!("[gaffer] Warning: could not mark run as interrupted: {}", e),
+        }
+        return Ok(exit_code);
+    }
 
     // 5. Discover report files (only files written during this run)
     // When --report is passed with literal file paths (not globs), resolve them directly.

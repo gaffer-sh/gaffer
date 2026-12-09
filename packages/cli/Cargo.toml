@@ -25,6 +25,8 @@ dialoguer = "0.11"
 open = "5"
 ureq = { version = "3", features = [ "json" ] }
 serde_json = "1"
+# Ctrl-C and SIGTERM handler so `gaffer test` records an interrupted run (GAF-713).
+ctrlc = { version = "3.5", features = [ "termination" ] }
 tempfile = { version = "3", optional = true }
 # Tokio runtime — only used by `gaffer upload` to drive the async MPU client
 # in gaffer-core. Multi-thread runtime keeps the 8-way part PUT concurrency

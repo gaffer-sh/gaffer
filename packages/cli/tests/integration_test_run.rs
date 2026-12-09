@@ -207,3 +207,108 @@ fn a_nonzero_exit_with_an_all_pass_report_is_marked_incomplete() {
     );
     assert_eq!(lines[top + 2], "Health: not shown (runner exited 1)", "stderr: {stderr}");
 }
+
+/// GAF-713: Ctrl-C (SIGINT) or SIGTERM to the foreground process group records the run
+/// as `interrupted` and passes on the child's exit code (128 + signal).
+#[cfg(unix)]
+#[test]
+fn a_signal_to_the_process_group_records_the_run_as_interrupted() {
+    for (signal, expected_code) in [("INT", 130), ("TERM", 143)] {
+        assert_signal_interrupts_the_run(signal, expected_code);
+    }
+}
+
+/// GAF-713: a signal sent to gaffer alone never reaches the child; a second one stops gaffer.
+#[cfg(unix)]
+#[test]
+fn a_second_signal_to_gaffer_alone_exits_while_the_child_runs() {
+    let (dir, mut child, _guard) = spawn_gaffer_in_own_group();
+    let sleep_pid = std::fs::read_to_string(dir.path().join("started")).unwrap().trim().to_string();
+
+    kill(&["-INT", &child.id().to_string()]);
+    // Two signals pending at once coalesce into one, so give the first time to be handled.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    kill(&["-INT", &child.id().to_string()]);
+
+    let status = wait_for_exit(&mut child, "second SIGINT");
+    assert_eq!(status.code(), Some(130), "status {status:?}");
+    assert!(
+        Command::new("kill").args(["-0", &sleep_pid]).status().unwrap().success(),
+        "the test command should still be running"
+    );
+}
+
+/// Kills the whole group on drop, so a failed assertion never leaves a `sleep` behind.
+#[cfg(unix)]
+struct KillGroup(u32);
+
+#[cfg(unix)]
+impl Drop for KillGroup {
+    fn drop(&mut self) {
+        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", self.0)]).stderr(std::process::Stdio::null()).status();
+    }
+}
+
+#[cfg(unix)]
+fn kill(args: &[&str]) {
+    assert!(Command::new("kill").args(args).status().unwrap().success(), "kill {args:?} failed");
+}
+
+/// Start `gaffer test -- sh -c '… exec sleep 30'` in its own process group and return once
+/// the test command runs. The `started` file holds the `sleep` pid.
+#[cfg(unix)]
+fn spawn_gaffer_in_own_group() -> (tempfile::TempDir, std::process::Child, KillGroup) {
+    use std::os::unix::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaffer"));
+    for var in ["GAFFER_PROJECT_TOKEN", "GAFFER_UPLOAD_TOKEN", "GAFFER_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"] {
+        cmd.env_remove(var);
+    }
+    let child = cmd
+        .current_dir(dir.path())
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args(["test", "--data-dir"])
+        .arg(dir.path())
+        .args(["--", "sh", "-c", "echo $$ > pid && mv pid started && exec sleep 30"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("failed to spawn gaffer");
+    let guard = KillGroup(child.id());
+
+    // The child starts only after `start_run`, so the marker means the run row exists.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !dir.path().join("started").exists() {
+        assert!(Instant::now() < deadline, "test command never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    (dir, child, guard)
+}
+
+#[cfg(unix)]
+fn wait_for_exit(child: &mut std::process::Child, what: &str) -> std::process::ExitStatus {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        assert!(Instant::now() < deadline, "{what}: gaffer did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn assert_signal_interrupts_the_run(signal: &str, expected_code: i32) {
+    let (dir, mut child, _guard) = spawn_gaffer_in_own_group();
+    kill(&[&format!("-{signal}"), "--", &format!("-{}", child.id())]);
+
+    let status = wait_for_exit(&mut child, &format!("SIG{signal}"));
+    assert_eq!(status.code(), Some(expected_code), "SIG{signal}: status {status:?}");
+    let db = Database::open(&dir.path().join(".gaffer").join("data.db")).unwrap();
+    assert_eq!(db.get_run_count_by_status(RunStatus::Interrupted).unwrap(), 1, "SIG{signal}");
+    assert_eq!(db.get_run_count_by_status(RunStatus::Running).unwrap(), 0, "SIG{signal}");
+}
