@@ -923,6 +923,9 @@ fn build_http_client(config: &UploadConfig) -> UploadResult<Client> {
         )
     })?;
     headers.insert("gaffer-client-version", version);
+    if let Some(setup) = setup_header(std::env::var("GAFFER_SETUP").ok().as_deref()) {
+        headers.insert("gaffer-setup", setup);
+    }
 
     Client::builder()
         // The per-request timeout governs each individual HTTP call. A large
@@ -933,6 +936,16 @@ fn build_http_client(config: &UploadConfig) -> UploadResult<Client> {
         .default_headers(headers)
         .build()
         .map_err(|e| UploadError::unexpected("http_init", format!("HTTP client init: {}", e)))
+}
+
+/// `gaffer-setup` header from `GAFFER_SETUP`, which a workflow `gaffer init`
+/// wrote sets, so upload analytics can count uploads from that setup path.
+/// Only short ASCII tokens pass; anything else is dropped rather than sent.
+fn setup_header(raw: Option<&str>) -> Option<header::HeaderValue> {
+    raw.filter(|v| {
+        !v.is_empty() && v.len() <= 32 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+    .and_then(|v| header::HeaderValue::from_str(v).ok())
 }
 
 // ----- Small bundle path ---------------------------------------------------
@@ -1602,6 +1615,15 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tempfile::TempDir;
+
+    #[test]
+    fn setup_header_passes_short_tokens_only() {
+        assert_eq!(setup_header(Some("init")).unwrap(), "init");
+        assert_eq!(setup_header(Some("wizard_v2-a")).unwrap(), "wizard_v2-a");
+        for bad in [None, Some(""), Some("in it"), Some("init\n"), Some("ïnit"), Some(&*"a".repeat(33))] {
+            assert!(setup_header(bad).is_none(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn dashboard_session_url_uses_the_default_host() {

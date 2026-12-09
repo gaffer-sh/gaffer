@@ -232,6 +232,153 @@ pub fn check_reporter(framework: &Framework) -> PatchResult {
     }
 }
 
+/// The CI job for one framework: setup steps (YAML, indented as job steps), the
+/// test command, and the report it writes. The report path is the one this
+/// module's reporter instructions configure; where a CLI flag can write it, the
+/// command passes the flag too, so CI gets the report without that config change.
+pub struct CiJob {
+    pub setup: String,
+    pub test_command: String,
+    pub report_path: &'static str,
+}
+
+/// What the repo holds that changes the CI job: the Node lockfile, whether
+/// nextest has a `ci` profile that writes JUnit, and whether the bundle has
+/// rspec_junit_formatter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CiContext {
+    pub node: NodeInstall,
+    pub nextest_junit: bool,
+    pub rspec_junit: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeInstall {
+    pub manager: PackageManager,
+    /// The lockfile sits at the repo root, above the project, so install runs there.
+    pub at_repo_root: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PackageManager {
+    /// `pinned`: the repo-root package.json names a pnpm `packageManager`, which
+    /// pnpm/action-setup@v4 reads; without it the action needs a version.
+    Pnpm { pinned: bool },
+    Yarn,
+    Npm,
+    Unlocked,
+}
+
+impl CiContext {
+    pub fn detect(project_root: &Path, repo_root: &Path) -> Self {
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap_or_default();
+        let node = [(project_root, false), (repo_root, true)]
+            .into_iter()
+            .find_map(|(dir, at_repo_root)| {
+                let manager = if dir.join("pnpm-lock.yaml").exists() {
+                    let root_pkg = read(repo_root.join("package.json"));
+                    PackageManager::Pnpm { pinned: root_pkg.contains("\"packageManager\"") && root_pkg.contains("pnpm@") }
+                } else if dir.join("yarn.lock").exists() {
+                    PackageManager::Yarn
+                } else if dir.join("package-lock.json").exists() {
+                    PackageManager::Npm
+                } else {
+                    return None;
+                };
+                Some(NodeInstall { manager, at_repo_root })
+            })
+            .unwrap_or(NodeInstall { manager: PackageManager::Unlocked, at_repo_root: false });
+        let nextest_junit = [project_root, repo_root]
+            .iter()
+            .any(|dir| read(dir.join(".config/nextest.toml")).contains("[profile.ci.junit]"));
+        let rspec_junit = [project_root, repo_root]
+            .iter()
+            .any(|dir| ["Gemfile", "Gemfile.lock"].iter().any(|f| read(dir.join(f)).contains("rspec_junit_formatter")));
+        CiContext { node, nextest_junit, rspec_junit }
+    }
+}
+
+/// Setup steps for a Node job, and the prefix that runs a package binary.
+fn node_setup(node: &NodeInstall) -> (String, &'static str) {
+    let (action, install, run) = match node.manager {
+        PackageManager::Pnpm { pinned: true } => ("      - uses: pnpm/action-setup@v4\n\n", "pnpm install --frozen-lockfile", "pnpm exec"),
+        PackageManager::Pnpm { pinned: false } => (
+            "      - uses: pnpm/action-setup@v4\n        with:\n          version: latest\n\n",
+            "pnpm install --frozen-lockfile",
+            "pnpm exec",
+        ),
+        PackageManager::Yarn => ("", "yarn install --frozen-lockfile", "yarn"),
+        PackageManager::Npm => ("", "npm ci", "npx"),
+        PackageManager::Unlocked => ("", "npm install", "npx"),
+    };
+    let dir = if node.at_repo_root { "        working-directory: .\n" } else { "" };
+    (
+        format!("{action}      - uses: actions/setup-node@v4\n        with:\n          node-version: lts/*\n\n      - run: {install}\n{dir}\n"),
+        run,
+    )
+}
+
+const PYTHON_SETUP: &str = "      - uses: actions/setup-python@v5\n        with:\n          python-version: '3.x'\n\n      - run: pip install pytest\n\n";
+const GO_SETUP: &str = "      - uses: actions/setup-go@v5\n        with:\n          go-version: stable\n\n";
+
+/// `None` when CI can't produce a report without setup init can't see: cargo
+/// without a nextest `ci` profile, rspec without rspec_junit_formatter.
+pub fn ci_job(framework: &Framework, ctx: &CiContext) -> Option<CiJob> {
+    let mut job = ci_job_for(framework, ctx)?;
+    // `.gaffer/` is gitignored, so a fresh checkout lacks the folder and not every reporter creates it.
+    if job.report_path.starts_with(".gaffer/") {
+        job.test_command = format!("mkdir -p .gaffer/reports && {}", job.test_command);
+    }
+    Some(job)
+}
+
+fn ci_job_for(framework: &Framework, ctx: &CiContext) -> Option<CiJob> {
+    let job = |setup: &str, test_command: String, report_path| Some(CiJob { setup: setup.to_string(), test_command, report_path });
+    let junit = GAFFER_JUNIT_PATH;
+    let (node, run) = node_setup(&ctx.node);
+    match framework {
+        Framework::Vitest(_) => job(
+            &node,
+            format!("{run} vitest run --reporter=json --outputFile={GAFFER_VITEST_JSON_PATH}"),
+            GAFFER_VITEST_JSON_PATH,
+        ),
+        Framework::Playwright(_) => job(
+            &node,
+            format!(
+                "{run} playwright install --with-deps && PLAYWRIGHT_JSON_OUTPUT_NAME={GAFFER_PLAYWRIGHT_JSON_PATH} {run} playwright test --reporter=json"
+            ),
+            GAFFER_PLAYWRIGHT_JSON_PATH,
+        ),
+        Framework::Jest(_) => job(&node, format!("{run} jest --json --outputFile=jest-results.json"), "jest-results.json"),
+        Framework::Mocha(_) => job(
+            &node,
+            format!("{run} mocha --reporter mocha-junit-reporter --reporter-options mochaFile={junit}"),
+            junit,
+        ),
+        Framework::Pytest(_) => job(PYTHON_SETUP, format!("pytest --junitxml={junit}"), junit),
+        Framework::Go => job(
+            GO_SETUP,
+            format!("go install gotest.tools/gotestsum@latest && gotestsum --junitfile {junit} -- ./..."),
+            junit,
+        ),
+        Framework::Rspec if ctx.rspec_junit => job(
+            "",
+            format!("bundle install && bundle exec rspec --format progress --format RspecJunitFormatter --out {junit}"),
+            junit,
+        ),
+        Framework::Rspec => None,
+        Framework::DotNet(_) => job("", format!("dotnet test --logger \"junit;LogFilePath={junit}\""), junit),
+        // The cargo2junit route needs nightly; nextest writes JUnit on stable once `.config/nextest.toml` asks.
+        Framework::CargoTest if ctx.nextest_junit => job(
+            "",
+            "cargo install cargo-nextest --locked && cargo nextest run --profile ci".into(),
+            "target/nextest/ci/junit.xml",
+        ),
+        Framework::CargoTest => None,
+        Framework::PHPUnit(_) => job("", format!("composer install && vendor/bin/phpunit --log-junit {junit}"), junit),
+    }
+}
+
 // --- Shared helpers ---
 
 /// Check if a JS/TS config file already has a supported reporter configured.

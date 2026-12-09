@@ -1,7 +1,8 @@
 //! `gaffer init` — interactive setup: framework detection, reporter guidance, auth, config generation.
 //! `gaffer init --global` — set up global authentication (writes to ~/.config/gaffer/).
 
-use std::path::Path;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
@@ -11,7 +12,7 @@ use dialoguer::Confirm;
 
 use crate::commands::login::{self, DeviceFlowError};
 use crate::config;
-use crate::framework::{self, Framework, PatchResult};
+use crate::framework::{self, CiContext, CiJob, Framework, PatchResult};
 
 const DEFAULT_API_URL: &str = "https://app.gaffer.sh";
 const SESSION_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -100,7 +101,10 @@ pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
         .context("Failed to write .gaffer/config.toml")?;
     println!("  {} {}", "Created:".green().bold(), config_path.display());
 
-    // 6. Done
+    // 6. GitHub Actions upload workflow (only when the repo has .github/workflows)
+    workflow_step(project_root, &frameworks)?;
+
+    // 7. Done
     println!();
     if token.is_some() {
         println!(
@@ -383,6 +387,154 @@ fn poll_session_once(poll_url: &str) -> SessionPoll {
     }
 }
 
+/// What the GitHub Actions step of `gaffer init` did.
+#[derive(Debug, PartialEq)]
+enum WorkflowOutcome {
+    NoWorkflowsDir,
+    AlreadyPresent(PathBuf),
+    Written(PathBuf),
+    Printed,
+}
+
+/// The upload workflow, matching the dashboard wizard's (`githubActionWorkflow` in
+/// apps/dashboard/app/utils/onboarding-snippets.ts). `subdir` is the project's path
+/// inside the repo when init runs below the git root.
+fn render_workflow(job: Option<CiJob>, subdir: Option<&str>) -> String {
+    let (setup, test_step, report) = match job {
+        Some(job) => (job.setup, format!("        run: {}\n", job.test_command), job.report_path),
+        None => (String::new(), "        # TODO: replace with your test command\n        run: <your test command>\n".to_string(), ".gaffer/reports/"),
+    };
+    let (defaults, report_path) = match subdir {
+        Some(dir) => (format!("    defaults:\n      run:\n        working-directory: {dir}\n"), format!("{dir}/{report}")),
+        None => (String::new(), report.to_string()),
+    };
+    format!(
+        "# Add GAFFER_PROJECT_TOKEN as a repository secret first:\n\
+         # Settings → Secrets and variables → Actions → New repository secret\n\
+         \n\
+         name: Upload Test Reports\n\
+         \n\
+         on: [push, pull_request]\n\
+         \n\
+         jobs:\n\
+         \x20 test:\n\
+         \x20   runs-on: ubuntu-latest\n\
+         {defaults}\
+         \x20   steps:\n\
+         \x20     - uses: actions/checkout@v4\n\
+         \n\
+         {setup}\
+         \x20     - name: Run tests\n\
+         {test_step}\
+         \n\
+         \x20     # if: always() so a failing test run still uploads its report\n\
+         \x20     - name: Upload to Gaffer\n\
+         \x20       uses: gaffer-sh/gaffer-uploader@v2\n\
+         \x20       if: always()\n\
+         \x20       env:\n\
+         \x20         GAFFER_SETUP: init\n\
+         \x20       with:\n\
+         \x20         gaffer_upload_token: ${{{{ secrets.GAFFER_PROJECT_TOKEN }}}}\n\
+         \x20         report_path: {report_path}\n\
+         \x20         commit_sha: ${{{{ github.sha }}}}\n\
+         \x20         branch: ${{{{ github.head_ref || github.ref_name }}}}\n"
+    )
+}
+
+/// Write `.github/workflows/gaffer.yml` under `repo_root` if the user agrees and no
+/// workflow there uploads to Gaffer yet. Never edits or overwrites a file.
+fn offer_workflow(repo_root: &Path, yaml: &str, confirm: impl FnOnce() -> Result<bool>) -> Result<WorkflowOutcome> {
+    let dir = repo_root.join(".github/workflows");
+    if !dir.is_dir() {
+        return Ok(WorkflowOutcome::NoWorkflowsDir);
+    }
+    let target = dir.join("gaffer.yml");
+    if target.exists() {
+        return Ok(WorkflowOutcome::AlreadyPresent(target));
+    }
+    if let Some(existing) = find_gaffer_step(&dir) {
+        return Ok(WorkflowOutcome::AlreadyPresent(existing));
+    }
+    if !confirm()? {
+        return Ok(WorkflowOutcome::Printed);
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .with_context(|| format!("Failed to create {}", target.display()))?;
+    file.write_all(yaml.as_bytes())
+        .with_context(|| format!("Failed to write {}", target.display()))?;
+    Ok(WorkflowOutcome::Written(target))
+}
+
+fn find_gaffer_step(dir: &Path) -> Option<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")))
+        .collect();
+    files.sort();
+    files.into_iter().find(|p| {
+        std::fs::read_to_string(p).is_ok_and(|c| {
+            c.contains("gaffer-sh/gaffer-uploader") || c.contains("gaffer upload") || c.contains("gaffer test")
+        })
+    })
+}
+
+/// The git toplevel holding `project_root`, else `project_root` itself.
+fn repo_root(project_root: &Path) -> PathBuf {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(project_root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .unwrap_or_else(|| project_root.to_path_buf())
+}
+
+fn workflow_step(project_root: &Path, frameworks: &[Framework]) -> Result<()> {
+    let root = repo_root(project_root);
+    let subdir = std::fs::canonicalize(project_root)
+        .ok()
+        .and_then(|p| Some(p.strip_prefix(std::fs::canonicalize(&root).ok()?).ok()?.to_path_buf()))
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"));
+    let ctx = CiContext::detect(project_root, &root);
+    let yaml = render_workflow(frameworks.first().and_then(|fw| framework::ci_job(fw, &ctx)), subdir.as_deref());
+    let outcome = offer_workflow(&root, &yaml, || {
+        if !std::io::stdin().is_terminal() {
+            return Ok(false);
+        }
+        Confirm::new()
+            .with_prompt("  Write a GitHub Actions workflow that uploads test reports to Gaffer? (.github/workflows/gaffer.yml)")
+            .default(true)
+            .interact()
+            .context("Failed to read input")
+    })?;
+    match outcome {
+        WorkflowOutcome::NoWorkflowsDir => {}
+        WorkflowOutcome::AlreadyPresent(path) => println!(
+            "  {} A Gaffer upload step already exists in {}",
+            "Note:".bold(),
+            path.display()
+        ),
+        WorkflowOutcome::Written(path) => {
+            println!("  {} {}", "Created:".green().bold(), path.display());
+            println!("  Add the GAFFER_PROJECT_TOKEN repository secret, then push.");
+        }
+        WorkflowOutcome::Printed => {
+            println!("  To upload from GitHub Actions, add this as .github/workflows/gaffer.yml:");
+            println!();
+            println!("{yaml}");
+        }
+    }
+    Ok(())
+}
+
 /// Append `.gaffer/` to `.gitignore` if it exists and doesn't already contain it.
 fn ensure_gitignore(project_root: &Path) {
     let gitignore_path = project_root.join(".gitignore");
@@ -430,6 +582,7 @@ fn ensure_gitignore(project_root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framework::{NodeInstall, PackageManager};
     use crate::http_mock::mock_once;
 
     fn poll(status_line: &'static str, body: &str) -> SessionPoll {
@@ -471,5 +624,197 @@ mod tests {
         assert_eq!(poll("HTTP/1.1 429 Too Many Requests", "{}"), SessionPoll::RateLimited);
         assert!(matches!(poll("HTTP/1.1 503 Service Unavailable", "{}"), SessionPoll::Transient(_)));
         assert!(matches!(poll("HTTP/1.1 200 OK", "not json"), SessionPoll::Transient(_)));
+    }
+    fn workflows_dir(root: &Path) -> PathBuf {
+        let dir = root.join(".github/workflows");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn ctx(manager: PackageManager) -> CiContext {
+        CiContext { node: NodeInstall { manager, at_repo_root: false }, nextest_junit: false, rspec_junit: false }
+    }
+
+    fn render(fw: &Framework, ctx: &CiContext, subdir: Option<&str>) -> String {
+        render_workflow(framework::ci_job(fw, ctx), subdir)
+    }
+
+    fn vitest() -> Framework {
+        Framework::Vitest(PathBuf::from("vitest.config.ts"))
+    }
+
+    #[test]
+    fn writes_gaffer_yml_when_no_upload_step_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = workflows_dir(root.path());
+        std::fs::write(dir.join("ci.yml"), "name: CI\non: push\n").unwrap();
+        let yaml = render(&vitest(), &ctx(PackageManager::Npm), None);
+
+        let outcome = offer_workflow(root.path(), &yaml, || Ok(true)).unwrap();
+
+        assert_eq!(outcome, WorkflowOutcome::Written(dir.join("gaffer.yml")));
+        let written = std::fs::read_to_string(dir.join("gaffer.yml")).unwrap();
+        assert_eq!(written, yaml);
+        assert!(written.contains("report_path: .gaffer/reports/vitest-results.json"), "{written}");
+        assert!(written.contains("gaffer_upload_token: ${{ secrets.GAFFER_PROJECT_TOKEN }}"), "{written}");
+        assert!(written.contains("uses: gaffer-sh/gaffer-uploader@v2"), "{written}");
+        assert!(written.contains("GAFFER_SETUP: init"), "{written}");
+        assert!(
+            written.contains("run: mkdir -p .gaffer/reports && npx vitest run --reporter=json --outputFile=.gaffer/reports/vitest-results.json"),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn declining_writes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = workflows_dir(root.path());
+        let outcome = offer_workflow(root.path(), "yaml", || Ok(false)).unwrap();
+        assert_eq!(outcome, WorkflowOutcome::Printed);
+        assert!(!dir.join("gaffer.yml").exists());
+    }
+
+    #[test]
+    fn an_existing_gaffer_yml_is_left_untouched() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = workflows_dir(root.path());
+        std::fs::write(dir.join("gaffer.yml"), "mine\n").unwrap();
+        let outcome = offer_workflow(root.path(), "yaml", || panic!("must not prompt")).unwrap();
+        assert_eq!(outcome, WorkflowOutcome::AlreadyPresent(dir.join("gaffer.yml")));
+        assert_eq!(std::fs::read(dir.join("gaffer.yml")).unwrap(), b"mine\n");
+    }
+
+    #[test]
+    fn another_workflow_with_a_gaffer_step_blocks_the_write() {
+        for body in ["- uses: gaffer-sh/gaffer-uploader@v2\n", "- run: gaffer upload report.xml\n", "- run: gaffer test -- pytest\n"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = workflows_dir(root.path());
+            std::fs::write(dir.join("ci.yaml"), body).unwrap();
+            let outcome = offer_workflow(root.path(), "yaml", || panic!("must not prompt")).unwrap();
+            assert_eq!(outcome, WorkflowOutcome::AlreadyPresent(dir.join("ci.yaml")), "{body}");
+            assert_eq!(std::fs::read_to_string(dir.join("ci.yaml")).unwrap(), body);
+            assert!(!dir.join("gaffer.yml").exists());
+        }
+    }
+
+    #[test]
+    fn no_workflows_dir_does_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let outcome = offer_workflow(root.path(), "yaml", || panic!("must not prompt")).unwrap();
+        assert_eq!(outcome, WorkflowOutcome::NoWorkflowsDir);
+        assert!(!root.path().join(".github").exists());
+    }
+
+    #[test]
+    fn no_framework_leaves_a_todo_command() {
+        let yaml = render_workflow(None, None);
+        assert!(yaml.contains("# TODO"), "{yaml}");
+        assert!(yaml.contains("run: <your test command>"), "{yaml}");
+        assert!(yaml.contains("report_path: .gaffer/reports/"), "{yaml}");
+    }
+
+    #[test]
+    fn a_subdirectory_project_runs_there_and_uploads_from_there() {
+        let yaml = render(&vitest(), &ctx(PackageManager::Npm), Some("web"));
+        assert!(yaml.contains("working-directory: web"), "{yaml}");
+        assert!(yaml.contains("report_path: web/.gaffer/reports/vitest-results.json"), "{yaml}");
+    }
+    #[test]
+    fn pytest_and_playwright_write_their_report_from_the_command_line() {
+        let pytest = render(
+            &Framework::Pytest(crate::framework::PytestConfig::PytestIni(PathBuf::from("pytest.ini"))),
+            &ctx(PackageManager::Npm),
+            None,
+        );
+        assert!(pytest.contains("run: mkdir -p .gaffer/reports && pytest --junitxml=.gaffer/reports/junit.xml\n"), "{pytest}");
+        assert!(pytest.contains("report_path: .gaffer/reports/junit.xml\n"), "{pytest}");
+
+        let playwright = render(&Framework::Playwright(PathBuf::from("playwright.config.ts")), &ctx(PackageManager::Npm), None);
+        assert!(
+            playwright.contains(
+                "run: mkdir -p .gaffer/reports && npx playwright install --with-deps && PLAYWRIGHT_JSON_OUTPUT_NAME=.gaffer/reports/playwright-results.json npx playwright test --reporter=json\n"
+            ),
+            "{playwright}"
+        );
+        assert!(playwright.contains("report_path: .gaffer/reports/playwright-results.json\n"), "{playwright}");
+    }
+    #[test]
+    fn the_node_install_step_follows_the_lockfile() {
+        for (lockfile, install, run) in [
+            ("pnpm-lock.yaml", "pnpm install --frozen-lockfile", "pnpm exec vitest run"),
+            ("yarn.lock", "yarn install --frozen-lockfile", "yarn vitest run"),
+            ("package-lock.json", "npm ci", "npx vitest run"),
+            ("", "npm install", "npx vitest run"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            if !lockfile.is_empty() {
+                std::fs::write(root.path().join(lockfile), "").unwrap();
+            }
+            let yaml = render(&vitest(), &CiContext::detect(root.path(), root.path()), None);
+            assert!(yaml.contains(&format!("      - run: {install}\n\n")), "{lockfile}: {yaml}");
+            assert!(yaml.contains(&format!("run: mkdir -p .gaffer/reports && {run} --reporter=json")), "{lockfile}: {yaml}");
+            assert_eq!(yaml.contains("pnpm/action-setup@v4"), lockfile == "pnpm-lock.yaml", "{lockfile}: {yaml}");
+            assert!(!yaml.contains("working-directory"), "{lockfile}: {yaml}");
+        }
+    }
+
+    #[test]
+    fn pnpm_setup_takes_the_version_from_package_manager_when_the_root_pins_one() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("pnpm-lock.yaml"), "").unwrap();
+        let unpinned = render(&vitest(), &CiContext::detect(root.path(), root.path()), None);
+        assert!(unpinned.contains("pnpm/action-setup@v4\n        with:\n          version: latest\n"), "{unpinned}");
+
+        std::fs::write(root.path().join("package.json"), r#"{"packageManager": "pnpm@9.15.0"}"#).unwrap();
+        let pinned = render(&vitest(), &CiContext::detect(root.path(), root.path()), None);
+        assert!(pinned.contains("      - uses: pnpm/action-setup@v4\n\n"), "{pinned}");
+    }
+
+    #[test]
+    fn a_subdirectory_with_the_lockfile_at_the_root_installs_at_the_root() {
+        let root = tempfile::tempdir().unwrap();
+        let web = root.path().join("web");
+        std::fs::create_dir(&web).unwrap();
+        std::fs::write(root.path().join("pnpm-lock.yaml"), "").unwrap();
+        let ctx = CiContext::detect(&web, root.path());
+        assert!(ctx.node.at_repo_root);
+        let yaml = render(&vitest(), &ctx, Some("web"));
+        assert!(yaml.contains("      - run: pnpm install --frozen-lockfile\n        working-directory: .\n"), "{yaml}");
+        assert!(yaml.contains("        working-directory: web\n"), "{yaml}");
+
+        std::fs::write(web.join("pnpm-lock.yaml"), "").unwrap();
+        assert!(!CiContext::detect(&web, root.path()).node.at_repo_root);
+    }
+
+    #[test]
+    fn cargo_uses_nextest_only_with_a_ci_junit_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let without = render(&Framework::CargoTest, &CiContext::detect(root.path(), root.path()), None);
+        assert!(without.contains("run: <your test command>"), "{without}");
+        assert!(without.contains("report_path: .gaffer/reports/\n"), "{without}");
+
+        std::fs::create_dir(root.path().join(".config")).unwrap();
+        std::fs::write(root.path().join(".config/nextest.toml"), "[profile.ci.junit]\npath = \"junit.xml\"\n").unwrap();
+        let with = render(&Framework::CargoTest, &CiContext::detect(root.path(), root.path()), None);
+        assert!(with.contains("cargo nextest run --profile ci"), "{with}");
+        assert!(with.contains("report_path: target/nextest/ci/junit.xml\n"), "{with}");
+    }
+    #[test]
+    fn rspec_writes_junit_only_with_the_formatter_in_the_bundle() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Gemfile"), "gem 'rspec'\n").unwrap();
+        let without = render(&Framework::Rspec, &CiContext::detect(root.path(), root.path()), None);
+        assert!(without.contains("run: <your test command>"), "{without}");
+        assert!(!without.contains("mkdir"), "{without}");
+
+        std::fs::write(root.path().join("Gemfile.lock"), "    rspec_junit_formatter (0.6.0)\n").unwrap();
+        let with = render(&Framework::Rspec, &CiContext::detect(root.path(), root.path()), None);
+        assert!(
+            with.contains(
+                "run: mkdir -p .gaffer/reports && bundle install && bundle exec rspec --format progress --format RspecJunitFormatter --out .gaffer/reports/junit.xml\n"
+            ),
+            "{with}"
+        );
+        assert!(with.contains("report_path: .gaffer/reports/junit.xml\n"), "{with}");
     }
 }
