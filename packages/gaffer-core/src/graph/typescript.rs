@@ -8,15 +8,21 @@
 //!   import('path')                 (dynamic)
 //!   require('path')                (CommonJS)
 //!   export ... from 'path'         (re-export)
+//!   vi.mock('path') / vi.doMock / jest.mock / vi.importActual / vi.importMock
 //!
 //! Resolution rules (intra-project only):
 //!   - Relative specifiers (./ ../) resolve against the importing file's dir
 //!   - Specifiers without an extension try .ts/.tsx/.js/.jsx/.mjs in order,
 //!     plus /index.ts variants for directory imports
-//!   - Bare specifiers (`react`, `@scope/pkg`) return None — out of scope
+//!   - Nuxt aliases, only inside a Nuxt app (nearest ancestor with a
+//!     `nuxt.config.{ts,js,mjs}`): `~~/` and `@@/` resolve to that root,
+//!     `~/` and `@/` to its `app/` dir (Nuxt 4 srcDir) or the root
+//!   - Other bare specifiers (`react`, `@scope/pkg`) return None. tsconfig
+//!     `paths` are not read.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use regex::Regex;
 
@@ -27,11 +33,51 @@ use super::ImportExtractor;
 /// something `./foo` should be allowed to resolve to.
 const RESOLVE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 
-pub struct TypeScriptExtractor;
+const NUXT_CONFIGS: &[&str] = &["nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"];
+
+pub struct TypeScriptExtractor {
+    /// Directory → its Nuxt root (`None` when not inside a Nuxt app).
+    nuxt_roots: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
+}
 
 impl TypeScriptExtractor {
     pub fn new() -> Self {
-        Self
+        Self {
+            nuxt_roots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Nearest ancestor of `dir`, inside `project_root`, holding a nuxt.config.
+    fn nuxt_root(&self, dir: &Path, project_root: &Path) -> Option<PathBuf> {
+        let mut cache = self.nuxt_roots.lock().ok()?;
+        if let Some(hit) = cache.get(dir) {
+            return hit.clone();
+        }
+        let found = dir
+            .ancestors()
+            .take_while(|d| d.starts_with(project_root))
+            .find(|d| NUXT_CONFIGS.iter().any(|c| d.join(c).is_file()))
+            .map(Path::to_path_buf);
+        cache.insert(dir.to_path_buf(), found.clone());
+        found
+    }
+
+    /// Expand a Nuxt alias (`~~/`, `@@/`, `~/`, `@/`) to a path, if the importer is in a Nuxt app.
+    fn expand_nuxt_alias(
+        &self,
+        specifier: &str,
+        importing_file: &Path,
+        project_root: &Path,
+    ) -> Option<PathBuf> {
+        let strip = |a: &str, b: &str| specifier.strip_prefix(a).or_else(|| specifier.strip_prefix(b));
+        let (rest, src_dir) = match strip("~~/", "@@/") {
+            Some(r) => (r, false),
+            None => (strip("~/", "@/")?, true),
+        };
+        let root = self.nuxt_root(importing_file.parent()?, project_root)?;
+        let app = root.join("app");
+        let base = if src_dir && app.is_dir() { app } else { root };
+        Some(base.join(rest))
     }
 }
 
@@ -60,6 +106,9 @@ fn import_regex() -> &'static Regex {
             |
               # CommonJS require('path')
               \brequire\s*\(\s*['"`]([^'"`]+)['"`]\s*\)
+            |
+              # test-runner module mocks: vi.mock('path'), vi.importActual<T>('path')
+              \b(?:vi|jest)\.(?:mock|doMock|importActual|importMock)\s*(?:<[^>]*>)?\s*\(\s*['"`]([^'"`]+)['"`]
             )
             "#,
         )
@@ -80,7 +129,7 @@ impl ImportExtractor for TypeScriptExtractor {
         let mut specifiers = Vec::new();
         for caps in import_regex().captures_iter(&cleaned) {
             // Each alternation produces a capture group; one of them is set.
-            for i in 1..=4 {
+            for i in 1..=5 {
                 if let Some(m) = caps.get(i) {
                     specifiers.push(m.as_str().to_string());
                     break;
@@ -91,13 +140,11 @@ impl ImportExtractor for TypeScriptExtractor {
     }
 
     fn resolve(&self, specifier: &str, importing_file: &Path, project_root: &Path) -> Option<PathBuf> {
-        // Bare specifiers (no leading ./, ../, or /) are external packages or
-        // path-mapped aliases. Skipping aliases is a known v0.1 limitation —
-        // tsconfig.json `paths` resolution is significant follow-up work.
         let is_relative = specifier.starts_with("./") || specifier.starts_with("../");
         let is_absolute = specifier.starts_with('/');
         if !is_relative && !is_absolute {
-            return None;
+            let raw = self.expand_nuxt_alias(specifier, importing_file, project_root)?;
+            return try_resolve_path(&raw, project_root);
         }
 
         let base = if is_absolute {
@@ -374,5 +421,89 @@ mod tests {
         assert!(resolved.is_some(), "should resolve ./utils to utils/index.ts");
         let p = resolved.unwrap();
         assert!(p.ends_with("index.ts"), "got {:?}", p);
+    }
+
+    /// Nuxt app nested under the project root, as in a monorepo:
+    /// `web/nuxt.config.ts`, `web/server/utils/auth.ts`, `web/tests/unit/foo.spec.ts`.
+    fn nuxt_fixture(with_app_dir: bool) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let web = dir.path().join("web");
+        std::fs::create_dir_all(web.join("server/utils")).unwrap();
+        std::fs::create_dir_all(web.join("tests/unit")).unwrap();
+        std::fs::write(web.join("nuxt.config.ts"), "export default {}").unwrap();
+        std::fs::write(web.join("server/utils/auth.ts"), "").unwrap();
+        std::fs::write(web.join("tests/unit/foo.spec.ts"), "").unwrap();
+        let composables = if with_app_dir { web.join("app/composables") } else { web.join("composables") };
+        std::fs::create_dir_all(&composables).unwrap();
+        std::fs::write(composables.join("useThing.ts"), "").unwrap();
+        dir
+    }
+
+    #[test]
+    fn extracts_vi_and_jest_mock_literals() {
+        let src = r#"
+            vi.mock('~~/server/utils/auth', () => ({}))
+            vi.doMock("./do-mock")
+            jest.mock('../jest-mock')
+            const real = await vi.importActual<typeof import('./actual')>('./actual')
+            const fake = await vi.importMock('./imported-mock')
+        "#;
+        let imports = TypeScriptExtractor::new().extract_imports(src);
+        for want in ["~~/server/utils/auth", "./do-mock", "../jest-mock", "./actual", "./imported-mock"] {
+            assert!(imports.contains(&want.to_string()), "missing {want}, got {imports:?}");
+        }
+    }
+
+    #[test]
+    fn resolves_nuxt_root_aliases() {
+        let dir = nuxt_fixture(false);
+        let spec = dir.path().join("web/tests/unit/foo.spec.ts");
+        let extractor = TypeScriptExtractor::new();
+        for alias in ["~~/server/utils/auth", "@@/server/utils/auth"] {
+            let resolved = extractor.resolve(alias, &spec, dir.path());
+            assert_eq!(resolved, Some(PathBuf::from("web/server/utils/auth.ts")), "{alias}");
+        }
+    }
+
+    #[test]
+    fn resolves_src_dir_alias_to_app_dir_when_present() {
+        let dir = nuxt_fixture(true);
+        let spec = dir.path().join("web/tests/unit/foo.spec.ts");
+        let extractor = TypeScriptExtractor::new();
+        for alias in ["~/composables/useThing", "@/composables/useThing"] {
+            let resolved = extractor.resolve(alias, &spec, dir.path());
+            assert_eq!(resolved, Some(PathBuf::from("web/app/composables/useThing.ts")), "{alias}");
+        }
+    }
+
+    #[test]
+    fn resolves_src_dir_alias_to_root_without_app_dir() {
+        let dir = nuxt_fixture(false);
+        let spec = dir.path().join("web/tests/unit/foo.spec.ts");
+        let resolved = TypeScriptExtractor::new().resolve("~/composables/useThing", &spec, dir.path());
+        assert_eq!(resolved, Some(PathBuf::from("web/composables/useThing.ts")));
+    }
+
+    #[test]
+    fn aliases_stay_unresolved_without_nuxt_config() {
+        let dir = nuxt_fixture(true);
+        std::fs::remove_file(dir.path().join("web/nuxt.config.ts")).unwrap();
+        let spec = dir.path().join("web/tests/unit/foo.spec.ts");
+        let extractor = TypeScriptExtractor::new();
+        assert_eq!(extractor.resolve("~~/server/utils/auth", &spec, dir.path()), None);
+        assert_eq!(extractor.resolve("~/composables/useThing", &spec, dir.path()), None);
+    }
+
+    #[test]
+    fn graph_links_specs_through_alias_import_and_vi_mock() {
+        let dir = nuxt_fixture(false);
+        let unit = dir.path().join("web/tests/unit");
+        std::fs::write(unit.join("login.spec.ts"), "import { login } from '~~/server/utils/auth'\n").unwrap();
+        std::fs::write(unit.join("session.spec.ts"), "vi.mock('~~/server/utils/auth', () => ({}))\n").unwrap();
+
+        let (graph, _) = super::super::build_graph(dir.path());
+        let importers = graph.reverse_reachable(Path::new("web/server/utils/auth.ts"), 1);
+        assert!(importers.contains(Path::new("web/tests/unit/login.spec.ts")), "{importers:?}");
+        assert!(importers.contains(Path::new("web/tests/unit/session.spec.ts")), "{importers:?}");
     }
 }

@@ -44,7 +44,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 
-const SCHEMA_VERSION: u32 = 1;
+// v2: TS extractor follows Nuxt aliases and vi.mock paths (GAF-110).
+const SCHEMA_VERSION: u32 = 2;
 
 /// SQLite-backed graph cache.
 pub struct GraphCache {
