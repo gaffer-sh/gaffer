@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -38,6 +38,13 @@ fn fail_run(core: &GafferCore, run_id: &str) {
     }
 }
 
+fn interrupt_run(core: &GafferCore, run_id: &str) {
+    match core.interrupt_run(run_id) {
+        Ok(()) => eprintln!("[gaffer] Interrupted: run recorded as interrupted"),
+        Err(e) => eprintln!("[gaffer] Warning: could not mark run as interrupted: {}", e),
+    }
+}
+
 /// Run the test command: spawn child, parse reports, store, analyze, print, sync.
 #[allow(clippy::too_many_arguments)]
 pub fn run(config: &Config, command: &[String], explicit_reports: &[String], format: &OutputFormat, show_errors: bool, compare: Option<&str>, fail_on: Option<&FailOn>, shard: Option<String>) -> Result<i32> {
@@ -49,12 +56,12 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
     let dirty = git::detect_dirty();
 
     // 2. Initialize gaffer-core
-    let core = GafferCore::new(GafferConfig {
+    let core = Arc::new(GafferCore::new(GafferConfig {
         token: config.token.clone(),
         api_url: config.api_url.clone(),
         project_root: config.project_root.to_string_lossy().to_string(),
     })
-    .context("Failed to initialize gaffer")?;
+    .context("Failed to initialize gaffer")?);
 
     // 3. Create test run
     let run_id = core
@@ -73,28 +80,34 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
     // Linux stamps mtimes from a coarse clock up to one tick behind now(), so a report written at once can predate it.
     let run_start = std::time::SystemTime::now() - std::time::Duration::from_millis(100);
     // A first signal only waits for the child, so the runner can shut down cleanly; a second
-    // one, or any after the child ended, exits gaffer (the stale-run sweep ends that run).
+    // one, or any after the child ended, exits gaffer, recording the run as interrupted unless a
+    // sync holds the database (then the stale-run sweep ends it).
+    // The handler runs on its own thread, so the child can die of the same Ctrl-C before it.
+    const CHILD_RUNNING: i32 = i32::MIN;
     let interrupted = Arc::new(AtomicBool::new(false));
-    let child_done = Arc::new(AtomicBool::new(false));
-    let (flag, done) = (Arc::clone(&interrupted), Arc::clone(&child_done));
+    let child_code = Arc::new(AtomicI32::new(CHILD_RUNNING));
+    let (flag, code, handler_core, handler_run_id) = (Arc::clone(&interrupted), Arc::clone(&child_code), Arc::clone(&core), run_id.clone());
     if let Err(e) = ctrlc::set_handler(move || {
-        if flag.swap(true, Ordering::SeqCst) || done.load(Ordering::SeqCst) {
-            std::process::exit(130);
+        let code = code.load(Ordering::SeqCst);
+        if flag.swap(true, Ordering::SeqCst) || code != CHILD_RUNNING {
+            if handler_core.try_interrupt_run(&handler_run_id) {
+                eprintln!("[gaffer] Interrupted: run recorded as interrupted");
+            }
+            // Pass on 128 + signal when the child died of this signal, as the main path does.
+            std::process::exit(if code > 128 { code } else { 130 });
         }
     }) {
         eprintln!("[gaffer] Warning: could not install the Ctrl-C handler: {}", e);
     }
     let start = std::time::Instant::now();
     let child_result = spawn_child(command, json_mode);
-    child_done.store(true, Ordering::SeqCst);
+    child_code.store(*child_result.as_ref().unwrap_or(&1), Ordering::SeqCst);
     let exit_code = child_result.inspect_err(|_| fail_run(&core, &run_id))?;
     let duration_ms = start.elapsed().as_millis() as f64;
 
-    if interrupted.load(Ordering::SeqCst) && exit_code != 0 {
-        match core.interrupt_run(&run_id) {
-            Ok(()) => eprintln!("[gaffer] Interrupted: run recorded as interrupted"),
-            Err(e) => eprintln!("[gaffer] Warning: could not mark run as interrupted: {}", e),
-        }
+    // 130 and 143 (128 + SIGINT/SIGTERM): the child can die of a group Ctrl-C before the handler sets the flag.
+    if (interrupted.load(Ordering::SeqCst) && exit_code != 0) || matches!(exit_code, 130 | 143) {
+        interrupt_run(&core, &run_id);
         return Ok(exit_code);
     }
 

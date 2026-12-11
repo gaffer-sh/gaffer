@@ -218,6 +218,28 @@ fn a_signal_to_the_process_group_records_the_run_as_interrupted() {
     }
 }
 
+/// GAF-967: a child that dies of Ctrl-C before gaffer's own handler runs still ends the run
+/// as `interrupted`. Simulated without a signal, so the handler never runs at all.
+#[cfg(unix)]
+#[test]
+fn a_child_killed_by_sigint_records_the_run_as_interrupted() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_gaffer"))
+        .current_dir(dir.path())
+        .env_remove("GAFFER_TOKEN")
+        .args(["test", "--data-dir"])
+        .arg(dir.path())
+        .args(["--", "sh", "-c", "kill -INT $$"])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("failed to spawn gaffer");
+
+    assert_eq!(status.code(), Some(130), "status {status:?}");
+    let db = Database::open(&dir.path().join(".gaffer").join("data.db")).unwrap();
+    assert_eq!(db.get_run_count_by_status(RunStatus::Interrupted).unwrap(), 1);
+    assert_eq!(db.get_run_count_by_status(RunStatus::Running).unwrap(), 0);
+}
+
 /// GAF-713: a signal sent to gaffer alone never reaches the child; a second one stops gaffer.
 #[cfg(unix)]
 #[test]

@@ -88,6 +88,19 @@ impl GafferCore {
         Ok(())
     }
 
+    /// `interrupt_run` for a signal handler: gives up after about 100 ms while the database is
+    /// busy (`sync` holds it across uploads), so Ctrl-C never waits on the network.
+    /// Returns whether the run was marked.
+    pub fn try_interrupt_run(&self, run_id: &str) -> bool {
+        for _ in 0..10 {
+            if let Ok(db) = self.db.try_lock() {
+                return db.interrupt_run(run_id, &chrono::Utc::now().to_rfc3339()).is_ok();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
     /// Update the framework for a run (detected from parsed report files).
     pub fn update_framework(&self, run_id: &str, framework: &str) -> Result<(), GafferError> {
         let db = self.lock_db()?;
@@ -889,6 +902,20 @@ mod tests {
 
         assert!(gaffer_dir.exists());
         assert!(db_path.exists());
+    }
+
+    #[test]
+    fn try_interrupt_run_gives_up_while_the_database_is_busy() {
+        let (core, _dir) = test_core();
+        let run_id = core.start_run(default_metadata()).unwrap();
+
+        let busy = core.db.lock().unwrap();
+        assert!(!core.try_interrupt_run(&run_id));
+        drop(busy);
+
+        assert!(core.try_interrupt_run(&run_id));
+        let db = core.db.lock().unwrap();
+        assert_eq!(db.get_run_count_by_status(RunStatus::Interrupted).unwrap(), 1);
     }
 
     fn default_metadata() -> RunMetadata {
