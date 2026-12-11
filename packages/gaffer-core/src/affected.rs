@@ -1,7 +1,8 @@
 //! Affected test detection — map changed source files to relevant test specs.
 //!
 //! Three strategies, combined via noisy-OR over independent confidences:
-//! 1. Naming convention (confidence 0.9): `src/auth.ts` → `src/auth.test.ts`
+//! 1. Naming convention (confidence 0.9): `src/auth.ts` → `src/auth.test.ts`;
+//!    0.85 in a mirrored tree such as `tests/unit/src/auth.test.ts`
 //! 2. Directory proximity (confidence 0.3): tests in sibling `__tests__/` directories
 //! 3. Import-graph reverse-reachability (confidence 0.7): test files that
 //!    transitively import the changed source. Opt-in via
@@ -9,7 +10,7 @@
 //!    on the heuristic-only path.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use crate::error::GafferError;
 use crate::graph::{build_graph, build_graph_cached, has_inline_rust_tests, GraphCache, ImportGraph};
@@ -474,10 +475,16 @@ fn is_test_file(path: &str) -> bool {
     false
 }
 
+/// Confidence for a naming-convention hit in a mirrored test tree. Slightly
+/// below a sibling hit: the match spans directories, so it is less direct.
+const MIRRORED_CONFIDENCE: f64 = 0.85;
+
 /// Strategy 1: Naming convention matching.
-/// Given `src/auth.ts`, look for `src/auth.test.ts`, `src/auth.spec.ts`, etc.
+/// Given `src/auth.ts`, look for `src/auth.test.ts`, `src/auth.spec.ts`,
+/// `src/__tests__/auth.test.ts`, and mirrored trees such as
+/// `tests/src/auth.test.ts` or `tests/unit/src/auth.test.ts`.
 fn find_by_naming_convention(project_root: &Path, source_file: &str, source_path: &Path) -> Vec<AffectedTest> {
-    let mut results = Vec::new();
+    let mut results: Vec<AffectedTest> = Vec::new();
 
     let stem = match source_path.file_stem().and_then(|s| s.to_str()) {
         Some(s) => s.to_string(),
@@ -489,38 +496,32 @@ fn find_by_naming_convention(project_root: &Path, source_file: &str, source_path
         None => return results,
     };
 
-    // Try each test suffix
-    for suffix in TEST_SUFFIXES {
-        let test_name = format!("{}{}", stem, suffix);
-        let test_path = parent.join(&test_name);
-        if test_path.exists() {
-            if let Ok(rel) = test_path.strip_prefix(project_root) {
-                results.push(AffectedTest {
-                    test_file: rel.to_string_lossy().to_string(),
-                    confidence: 0.9,
-                    strategy: "naming_convention".to_string(),
-                    source_file: source_file.to_string(),
-                    signals: Vec::new(),
-                });
-            }
-        }
+    let ext = source_path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut test_names: Vec<String> = TEST_SUFFIXES.iter().map(|suffix| format!("{}{}", stem, suffix)).collect();
+    if ext == "py" {
+        test_names.push(format!("test_{}.py", stem));
     }
 
-    // Python: test_auth.py for auth.py
-    let ext = source_path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if ext == "py" {
-        let test_name = format!("test_{}.py", stem);
-        let test_path = parent.join(&test_name);
+    let mut push = |test_path: &Path, confidence: f64| {
+        let Ok(rel) = test_path.strip_prefix(project_root) else { return };
+        let test_file = rel.to_string_lossy().to_string();
+        if results.iter().any(|r| r.test_file == test_file) {
+            return;
+        }
+        results.push(AffectedTest {
+            test_file,
+            confidence,
+            strategy: "naming_convention".to_string(),
+            source_file: source_file.to_string(),
+            signals: Vec::new(),
+        });
+    };
+
+    // Siblings: auth.test.ts, and test_auth.py for auth.py
+    for name in &test_names {
+        let test_path = parent.join(name);
         if test_path.exists() {
-            if let Ok(rel) = test_path.strip_prefix(project_root) {
-                results.push(AffectedTest {
-                    test_file: rel.to_string_lossy().to_string(),
-                    confidence: 0.9,
-                    strategy: "naming_convention".to_string(),
-                    source_file: source_file.to_string(),
-                    signals: Vec::new(),
-                });
-            }
+            push(&test_path, 0.9);
         }
     }
 
@@ -529,24 +530,66 @@ fn find_by_naming_convention(project_root: &Path, source_file: &str, source_path
         let test_dir = parent.join(test_dir_name);
         if test_dir.is_dir() {
             for suffix in TEST_SUFFIXES {
-                let test_name = format!("{}{}", stem, suffix);
-                let test_path = test_dir.join(&test_name);
+                let test_path = test_dir.join(format!("{}{}", stem, suffix));
                 if test_path.exists() {
-                    if let Ok(rel) = test_path.strip_prefix(project_root) {
-                        results.push(AffectedTest {
-                            test_file: rel.to_string_lossy().to_string(),
-                            confidence: 0.9,
-                            strategy: "naming_convention".to_string(),
-                            source_file: source_file.to_string(),
-                            signals: Vec::new(),
-                        });
-                    }
+                    push(&test_path, 0.9);
                 }
             }
         }
     }
 
+    for dir in mirrored_test_dirs(project_root, parent) {
+        for name in &test_names {
+            let test_path = dir.join(name);
+            if test_path.exists() {
+                push(&test_path, MIRRORED_CONFIDENCE);
+            }
+        }
+    }
+
     results
+}
+
+/// Directories that could hold a mirrored test for a source in `parent`:
+/// at each ancestor A up to the project root, A/<test dir>/<rel>/ and
+/// A/<test dir>/<subdir>/<rel>/, where <rel> is `parent` relative to A
+/// (also tried without a leading `src/`). Keeping <rel> stops a bare stem
+/// match in an unrelated directory.
+fn mirrored_test_dirs(project_root: &Path, parent: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    // `Path::starts_with` does not resolve `..`, so refuse sources that climb out of the root.
+    match parent.strip_prefix(project_root) {
+        Ok(rel) if !rel.components().any(|c| c == Component::ParentDir) => {}
+        _ => return dirs,
+    }
+    for ancestor in parent.ancestors() {
+        if !ancestor.starts_with(project_root) {
+            break;
+        }
+        let Ok(rel) = parent.strip_prefix(ancestor) else { break };
+        let mut rels = vec![rel];
+        if let Ok(no_src) = rel.strip_prefix("src") {
+            rels.push(no_src);
+        }
+        for test_dir_name in TEST_DIR_NAMES {
+            let test_dir = ancestor.join(test_dir_name);
+            if !test_dir.is_dir() {
+                continue;
+            }
+            let mut roots = vec![test_dir.clone()];
+            if let Ok(entries) = std::fs::read_dir(&test_dir) {
+                let subdirs = entries.flatten().take(DIR_ENTRY_LIMIT).map(|e| e.path());
+                roots.extend(subdirs.filter(|p| p.is_dir()));
+            }
+            for root in &roots {
+                dirs.extend(rels.iter().map(|rel| root.join(rel)));
+            }
+        }
+        if ancestor == project_root {
+            break;
+        }
+    }
+    dirs
 }
 
 /// Strategy 4: Coverage-history reverse lookup.
@@ -763,6 +806,104 @@ mod tests {
         let results = find_affected_tests(dir.path(), &["src/auth.ts".to_string()]);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].test_file, "src/__tests__/auth.test.ts");
+    }
+
+    fn touch(root: &Path, rel: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+
+    #[test]
+    fn naming_convention_finds_mirrored_test_tree() {
+        let dir = temp_dir();
+        touch(dir.path(), "src/lib/auth.ts");
+        touch(dir.path(), "tests/lib/auth.test.ts");
+
+        let results = find_affected_tests(dir.path(), &["src/lib/auth.ts".to_string()]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].test_file, "tests/lib/auth.test.ts");
+        assert_eq!(results[0].confidence, 0.85);
+        assert_eq!(results[0].strategy, "naming_convention");
+    }
+
+    #[test]
+    fn naming_convention_finds_mirrored_test_tree_one_level_down() {
+        let dir = temp_dir();
+        touch(dir.path(), "app/server/utils/auth.ts");
+        touch(dir.path(), "app/tests/unit/server/utils/auth.spec.ts");
+        touch(dir.path(), "app/tests/integration/server/utils/auth.test.ts");
+
+        let results = find_affected_tests(dir.path(), &["app/server/utils/auth.ts".to_string()]);
+        let mut files: Vec<&str> = results.iter().map(|t| t.test_file.as_str()).collect();
+        files.sort();
+        assert_eq!(
+            files,
+            vec![
+                "app/tests/integration/server/utils/auth.test.ts",
+                "app/tests/unit/server/utils/auth.spec.ts",
+            ]
+        );
+    }
+
+    #[test]
+    fn naming_convention_finds_mirrored_python_prefix() {
+        let dir = temp_dir();
+        touch(dir.path(), "pkg/core/auth.py");
+        touch(dir.path(), "tests/pkg/core/test_auth.py");
+
+        let results = find_affected_tests(dir.path(), &["pkg/core/auth.py".to_string()]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].test_file, "tests/pkg/core/test_auth.py");
+    }
+
+    #[test]
+    fn naming_convention_mirrored_tree_ignores_same_stem_elsewhere() {
+        let dir = temp_dir();
+        touch(dir.path(), "src/lib/auth.ts");
+        // Same stem, but the relative path does not mirror src/lib/.
+        touch(dir.path(), "tests/other/auth.test.ts");
+        touch(dir.path(), "tests/unit/other/auth.test.ts");
+        // Same stem and path in a sibling package's test tree.
+        touch(dir.path(), "packages/web/tests/lib/auth.test.ts");
+
+        let results = find_affected_tests(dir.path(), &["src/lib/auth.ts".to_string()]);
+        assert!(
+            results.is_empty(),
+            "got {:?}",
+            results.iter().map(|t| &t.test_file).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn mirrored_test_dirs_stay_inside_project_root() {
+        let dir = temp_dir();
+        let repo = dir.path().join("repo");
+        touch(&repo, "tests/other/x.test.ts");
+        fs::create_dir_all(repo.join("tests/fixtures")).unwrap();
+        touch(dir.path(), "other/x.ts");
+
+        let results = find_affected_tests(&repo, &["../other/x.ts".to_string()]);
+        assert!(
+            results.is_empty(),
+            "got {:?}",
+            results.iter().map(|t| &t.test_file).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn naming_convention_does_not_double_count_sibling_test_dir() {
+        let dir = temp_dir();
+        touch(dir.path(), "src/auth.ts");
+        touch(dir.path(), "src/__tests__/auth.test.ts");
+
+        let results = find_affected_tests_with_graph(dir.path(), &["src/auth.ts".to_string()]);
+        let hit = results
+            .iter()
+            .find(|t| t.test_file == "src/__tests__/auth.test.ts")
+            .unwrap();
+        // Naming 0.9 noisy-OR proximity 0.3 = 0.93; a second naming hit would push it higher.
+        assert!((hit.confidence - 0.93).abs() < 1e-6, "got {}", hit.confidence);
     }
 
     #[test]
@@ -1035,8 +1176,8 @@ mod tests {
 
     #[test]
     fn graph_strategy_finds_test_via_import() {
-        // Build a fixture: src/util.ts is imported by tests/util.test.ts, but
-        // they live in different parent directories so heuristic finds nothing.
+        // Build a fixture: src/util.ts is imported by tests/helpers.test.ts.
+        // The stems differ, so the heuristic finds nothing.
         let dir = temp_dir();
         let src = dir.path().join("src");
         let tests = dir.path().join("tests");
@@ -1044,19 +1185,19 @@ mod tests {
         fs::create_dir_all(&tests).unwrap();
         fs::write(src.join("util.ts"), "export const x = 1;").unwrap();
         fs::write(
-            tests.join("util.test.ts"),
+            tests.join("helpers.test.ts"),
             "import { x } from '../src/util';\ntest('x', () => {});",
         )
         .unwrap();
 
-        // Heuristic-only: empty (parent dirs differ, no __tests__/ sibling).
+        // Heuristic-only: empty (no same-stem test anywhere).
         let heuristic = find_affected_tests(dir.path(), &["src/util.ts".to_string()]);
         assert_eq!(heuristic.len(), 0, "heuristic should miss this layout");
 
         // With graph: finds the test via reverse-import.
         let with_graph = find_affected_tests_with_graph(dir.path(), &["src/util.ts".to_string()]);
         assert_eq!(with_graph.len(), 1, "graph should find the test");
-        assert!(with_graph[0].test_file.ends_with("util.test.ts"));
+        assert!(with_graph[0].test_file.ends_with("helpers.test.ts"));
         assert_eq!(with_graph[0].strategy, "import_graph");
         assert!((with_graph[0].confidence - 0.7).abs() < 1e-6);
     }
