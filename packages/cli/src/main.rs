@@ -457,11 +457,20 @@ fn main() {
                 );
                 match argv {
                     Some(argv) => {
-                        eprintln!(
-                            "[gaffer] --affected selected {} test file(s); running: {}",
-                            result.affected.len(),
-                            result.run_command.as_deref().unwrap_or("")
-                        );
+                        let cmd = result.run_command.as_deref().unwrap_or("");
+                        if result.truncated {
+                            eprintln!(
+                                "[gaffer] --affected found {} affected test files, more than {}; running the whole suite: {}",
+                                result.total_matches,
+                                commands::affected_tests::RESULT_CAP,
+                                cmd
+                            );
+                        } else {
+                            eprintln!(
+                                "[gaffer] --affected selected {} test file(s); running: {}",
+                                result.total_matches, cmd
+                            );
+                        }
                         argv
                     }
                     None => {

@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.2" name="com.example.CheckoutTest" time="1.204" tests="4" errors="0" skipped="0" failures="1" flakes="2">
+  <properties>
+    <property name="java.version" value="21.0.5"/>
+    <property name="surefire.rerunFailingTestsCount" value="2"/>
+  </properties>
+  <testcase name="totalIncludesTax" classname="com.example.CheckoutTest" time="0.012"/>
+  <testcase name="discountApplies" classname="com.example.CheckoutTest" time="0.031">
+    <flakyFailure message="expected: &lt;9.5&gt; but was: &lt;9.0&gt;" type="org.opentest4j.AssertionFailedError">
+      <stackTrace><![CDATA[org.opentest4j.AssertionFailedError: expected: <9.5> but was: <9.0>
+	at com.example.CheckoutTest.discountApplies(CheckoutTest.java:24)
+]]></stackTrace>
+      <system-out><![CDATA[applying discount SPRING10
+]]></system-out>
+    </flakyFailure>
+  </testcase>
+  <testcase name="paymentGatewayResponds" classname="com.example.CheckoutTest" time="0.405">
+    <flakyError message="Read timed out" type="java.net.SocketTimeoutException">
+      <stackTrace><![CDATA[java.net.SocketTimeoutException: Read timed out
+	at com.example.CheckoutTest.paymentGatewayResponds(CheckoutTest.java:41)
+]]></stackTrace>
+      <system-err><![CDATA[WARN gateway slow
+]]></system-err>
+    </flakyError>
+    <flakyError message="Connection reset" type="java.net.SocketException">
+      <stackTrace><![CDATA[java.net.SocketException: Connection reset
+	at com.example.CheckoutTest.paymentGatewayResponds(CheckoutTest.java:41)
+]]></stackTrace>
+    </flakyError>
+  </testcase>
+  <testcase name="refundRejectsNegative" classname="com.example.CheckoutTest" time="0.008">
+    <failure message="expected exception" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: expected exception
+	at com.example.CheckoutTest.refundRejectsNegative(CheckoutTest.java:57)
+]]></failure>
+    <system-out><![CDATA[refund -5
+]]></system-out>
+    <rerunFailure message="expected exception" type="java.lang.AssertionError">
+      <stackTrace><![CDATA[java.lang.AssertionError: expected exception
+	at com.example.CheckoutTest.refundRejectsNegative(CheckoutTest.java:57)
+]]></stackTrace>
+      <system-out><![CDATA[refund -5
+]]></system-out>
+    </rerunFailure>
+    <rerunFailure message="expected exception" type="java.lang.AssertionError">
+      <stackTrace><![CDATA[java.lang.AssertionError: expected exception
+	at com.example.CheckoutTest.refundRejectsNegative(CheckoutTest.java:57)
+]]></stackTrace>
+    </rerunFailure>
+  </testcase>
+</testsuite>

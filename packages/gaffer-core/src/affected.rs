@@ -82,9 +82,6 @@ const FAILURE_HISTORY_CONFIDENCE: f64 = 0.4;
 /// Maximum entries to scan per directory (prevents slow scans in large monorepos).
 const DIR_ENTRY_LIMIT: usize = 1000;
 
-/// Maximum total affected tests to return.
-const RESULT_CAP: usize = 100;
-
 /// Common test file suffixes/patterns by ecosystem.
 /// Note: `_tests.rs` (plural) is NOT here — it produces false positives on
 /// Rust source files like `affected_tests.rs` (a command, not a test). Cargo
@@ -147,15 +144,10 @@ pub fn find_affected_tests(project_root: &Path, changed_files: &[String]) -> Vec
                 })
                 .or_insert(test);
         }
-
-        if results.len() >= RESULT_CAP {
-            break;
-        }
     }
 
     let mut affected: Vec<AffectedTest> = results.into_values().collect();
     affected.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
-    affected.truncate(RESULT_CAP);
     affected
 }
 
@@ -379,7 +371,7 @@ fn apply_graph_strategy(
 }
 
 /// Combine per-test observations via noisy-OR, sort by combined
-/// confidence, cap at `RESULT_CAP`. Final stage shared across variants.
+/// confidence. Final stage shared across variants; capping is the caller's job.
 fn compose_results(hits: HashMap<String, Vec<AffectedTest>>) -> Vec<AffectedTest> {
     let mut combined: Vec<AffectedTest> = hits.into_values().map(combine_noisy_or)
         .collect();
@@ -388,7 +380,6 @@ fn compose_results(hits: HashMap<String, Vec<AffectedTest>>) -> Vec<AffectedTest
             .partial_cmp(&a.confidence)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    combined.truncate(RESULT_CAP);
     combined
 }
 
@@ -1221,5 +1212,26 @@ mod tests {
         assert!(results[0].confidence > 0.95, "expected ~0.97, got {}", results[0].confidence);
         // Naming-convention wins attribution (highest individual hit).
         assert_eq!(results[0].strategy, "naming_convention");
+    }
+
+    #[test]
+    fn graph_strategy_returns_every_match_past_one_hundred() {
+        // Capping is the caller's job: the CLI reports what it cut (GAF-965).
+        let dir = temp_dir();
+        let src = dir.path().join("src");
+        let tests = dir.path().join("tests");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&tests).unwrap();
+        fs::write(src.join("util.ts"), "export const x = 1;").unwrap();
+        for i in 0..120 {
+            fs::write(
+                tests.join(format!("t{i}.test.ts")),
+                "import { x } from '../src/util';\ntest('x', () => {});",
+            )
+            .unwrap();
+        }
+
+        let results = find_affected_tests_with_graph(dir.path(), &["src/util.ts".to_string()]);
+        assert_eq!(results.len(), 120);
     }
 }

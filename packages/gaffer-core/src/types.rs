@@ -432,6 +432,13 @@ pub struct AffectedTestsResult {
     /// been updated to thread signal-coverage through.
     #[serde(default)]
     pub signals: AffectedTestsSignalCoverage,
+    /// True when `affected` lists only the top matches; `run_command` then
+    /// runs the whole suite instead of naming files.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Every match found, including any left out of `affected`.
+    #[serde(default)]
+    pub total_matches: usize,
 }
 
 // =============================================================================

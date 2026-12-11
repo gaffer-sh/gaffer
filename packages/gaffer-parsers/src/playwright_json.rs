@@ -135,6 +135,7 @@ fn global_error_case(index: usize, error: &PlaywrightErrorMessage, root_dir: &st
         worker_index: None,
         variant: None,
         attachments: Vec::new(),
+        tags: Vec::new(),
     }
 }
 
@@ -221,6 +222,7 @@ fn collect_test_cases(
                 worker_index,
                 variant,
                 attachments: last_result.map(extract_attachments).unwrap_or_default(),
+                tags: Vec::new(),
             });
         }
     }

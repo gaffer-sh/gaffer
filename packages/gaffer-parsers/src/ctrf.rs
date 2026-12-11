@@ -91,6 +91,7 @@ impl Parser for CtrfParser {
                     worker_index: None,
                     variant: None,
                     attachments: Vec::new(),
+                    tags: Vec::new(),
                 }
             })
             .collect();

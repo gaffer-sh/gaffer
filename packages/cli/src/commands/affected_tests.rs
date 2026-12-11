@@ -9,6 +9,10 @@ use gaffer_core::types::{AffectedTestsResult, AffectedTestsSignalCoverage};
 use crate::framework;
 use crate::OutputFormat;
 
+/// Most affected tests listed in the output. Past it, `run_command` runs the
+/// whole suite: hundreds of spec paths would not fit a shell command line.
+pub(crate) const RESULT_CAP: usize = 100;
+
 /// Compute affected tests + run command without printing.
 ///
 /// Used by the standalone CLI command. For the integrated `gaffer test --affected`
@@ -48,21 +52,26 @@ pub fn compute_with_argv(
     graph: bool,
     no_cache: bool,
 ) -> (AffectedTestsResult, Option<Vec<String>>) {
-    let (affected, signals) = if graph {
+    let (mut affected, signals) = if graph {
         run_graph_strategy(project_root, files, no_cache)
     } else {
         run_heuristic_strategy(project_root, files)
     };
 
+    let total_matches = affected.len();
+    let truncated = total_matches > RESULT_CAP;
     let frameworks = framework::detect_frameworks(project_root);
-    let (argv, framework_name) = build_run_argv(project_root, &frameworks, &affected);
+    let (argv, framework_name) = build_run_argv(project_root, &frameworks, &affected, truncated);
     let run_command = argv.as_ref().map(|a| a.join(" "));
+    affected.truncate(RESULT_CAP);
 
     let result = AffectedTestsResult {
         affected,
         run_command,
         framework: framework_name,
         signals,
+        truncated,
+        total_matches,
     };
     (result, argv)
 }
@@ -194,17 +203,18 @@ fn run_graph_in_memory(
 /// and affected test files. Used by both the JSON-formatted `run_command` string
 /// (for display / external consumers) and the integrated `gaffer test --affected`
 /// spawn path (no shell parsing, so paths with spaces or shell metacharacters are
-/// passed through verbatim).
+/// passed through verbatim). With `whole_suite`, the argv names no files and
+/// runs every test the framework finds.
 pub(crate) fn build_run_argv(
     project_root: &Path,
     frameworks: &[framework::Framework],
     affected: &[gaffer_core::types::AffectedTest],
+    whole_suite: bool,
 ) -> (Option<Vec<String>>, Option<String>) {
     if affected.is_empty() || frameworks.is_empty() {
         return (None, frameworks.first().map(|f| f.to_string()));
     }
 
-    let test_files: Vec<String> = affected.iter().map(|a| a.test_file.clone()).collect();
     let fw = &frameworks[0];
     let pkg_mgr = affected::detect_package_manager(project_root).to_string();
 
@@ -226,7 +236,17 @@ pub(crate) fn build_run_argv(
         framework::Framework::PHPUnit(_) => (vec!["phpunit".into()], "phpunit"),
     };
 
-    argv.extend(test_files);
+    if whole_suite {
+        match fw {
+            framework::Framework::Go => argv.push("./...".into()),
+            framework::Framework::DotNet(_) => {
+                argv.pop(); // `--filter` takes the file list
+            }
+            _ => {}
+        }
+    } else {
+        argv.extend(affected.iter().map(|a| a.test_file.clone()));
+    }
     (Some(argv), Some(name.to_string()))
 }
 
@@ -237,7 +257,7 @@ fn print_human(result: &AffectedTestsResult) {
         return;
     }
 
-    eprintln!("Affected tests: {} files", result.affected.len());
+    eprintln!("Affected tests: {} files", result.total_matches);
     eprintln!();
 
     for test in &result.affected {
@@ -249,8 +269,68 @@ fn print_human(result: &AffectedTestsResult) {
         );
     }
 
+    if result.truncated {
+        let run_note = if result.run_command.is_some() { "; Run covers the whole suite" } else { "" };
+        eprintln!(
+            "  ... and {} more not listed ({} total){}.",
+            result.total_matches - result.affected.len(),
+            result.total_matches,
+            run_note,
+        );
+    }
+
     if let Some(cmd) = &result.run_command {
         eprintln!();
         eprintln!("Run: {}", cmd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn past_the_cap_reports_truncation_and_suggests_the_whole_suite() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("vitest.config.ts"), "").unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(root.join("src/util.ts"), "export const x = 1;").unwrap();
+        for i in 0..120 {
+            fs::write(
+                root.join(format!("tests/t{i}.test.ts")),
+                "import { x } from '../src/util';\ntest('x', () => {});",
+            )
+            .unwrap();
+        }
+
+        let (result, argv) =
+            compute_with_argv(root, &["src/util.ts".to_string()], true, true);
+
+        assert!(result.truncated);
+        assert_eq!(result.total_matches, 120);
+        assert_eq!(result.affected.len(), RESULT_CAP);
+        assert_eq!(result.run_command.as_deref(), Some("pnpm vitest"));
+        assert_eq!(argv, Some(vec!["pnpm".to_string(), "vitest".to_string()]));
+    }
+
+    #[test]
+    fn under_the_cap_lists_every_file_in_run_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("vitest.config.ts"), "").unwrap();
+        fs::write(root.join("pnpm-lock.yaml"), "").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/auth.ts"), "").unwrap();
+        fs::write(root.join("src/auth.test.ts"), "").unwrap();
+
+        let result = compute(root, &["src/auth.ts".to_string()], false, true);
+
+        assert!(!result.truncated);
+        assert_eq!(result.total_matches, 1);
+        assert_eq!(result.run_command.as_deref(), Some("pnpm vitest src/auth.test.ts"));
     }
 }

@@ -133,6 +133,7 @@ fn build_test_case(
         worker_index: None,
         variant: None,
         attachments: Vec::new(),
+        tags: Vec::new(),
     }
 }
 

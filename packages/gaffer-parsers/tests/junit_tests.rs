@@ -707,3 +707,120 @@ fn test_suite_level_failure_beside_testcases_adds_one_case() {
     assert_eq!(both["errorMessage"], "worker crashed");
     assert_eq!(both["errorStack"], "Worker exited with code 1");
 }
+
+// ============================================================================
+// Reruns, properties and attachments (GAF-785)
+// surefire-rerun.xml: shape from maven-surefire StatelessXmlReporter (rerunFailingTestsCount=2)
+// playwright-junit-retries.xml: shape from Playwright's junit.ts reporter (includeRetries)
+// ============================================================================
+
+#[test]
+fn test_surefire_flaky_failure_is_flaky_with_first_error() {
+    let report = parse_and_check(&load_fixture("surefire-rerun.xml"));
+    let tc = &report["testCases"][1];
+    assert_eq!(tc["status"], "flaky");
+    assert_eq!(tc["retryAttempt"], 1);
+    assert_eq!(tc["errorMessage"], "expected: <9.5> but was: <9.0>");
+    assert_eq!(
+        tc["errorStack"],
+        "org.opentest4j.AssertionFailedError: expected: <9.5> but was: <9.0>\n\tat com.example.CheckoutTest.discountApplies(CheckoutTest.java:24)"
+    );
+}
+
+#[test]
+fn test_surefire_flaky_error_counts_every_retry_and_keeps_the_first() {
+    let report = parse_and_check(&load_fixture("surefire-rerun.xml"));
+    let tc = &report["testCases"][2];
+    assert_eq!(tc["status"], "flaky");
+    assert_eq!(tc["retryAttempt"], 2);
+    assert_eq!(tc["errorMessage"], "Read timed out");
+    assert!(tc["errorStack"].as_str().unwrap().starts_with("java.net.SocketTimeoutException"));
+}
+
+#[test]
+fn test_surefire_rerun_failure_stays_failed_with_retry_count() {
+    let report = parse_and_check(&load_fixture("surefire-rerun.xml"));
+    let tc = &report["testCases"][3];
+    assert_eq!(tc["status"], "failed");
+    assert_eq!(tc["retryAttempt"], 2);
+    assert_eq!(tc["errorMessage"], "expected exception");
+}
+
+#[test]
+fn test_surefire_summary_counts_flaky_apart_from_passed() {
+    let report = parse_and_check(&load_fixture("surefire-rerun.xml"));
+    assert_eq!(report["summary"]["total"], 4);
+    assert_eq!(report["summary"]["passed"], 1);
+    assert_eq!(report["summary"]["flaky"], 2);
+    assert_eq!(report["summary"]["failed"], 1);
+    assert!(report["testCases"][0].get("retryAttempt").is_none());
+}
+
+#[test]
+fn test_suite_level_properties_do_not_become_tags() {
+    let report = parse_and_check(&load_fixture("surefire-rerun.xml"));
+    for tc in report["testCases"].as_array().unwrap() {
+        assert!(tc.get("tags").is_none(), "unexpected tags on {}", tc["name"]);
+    }
+}
+
+#[test]
+fn test_playwright_testcase_properties_become_tags() {
+    let report = parse_and_check(&load_fixture("playwright-junit-retries.xml"));
+    assert_eq!(report["testCases"][0]["tags"], serde_json::json!(["issue=GAF-785", "slow"]));
+    assert!(report["testCases"][1].get("tags").is_none());
+    assert_eq!(report["testCases"][2]["tags"], serde_json::json!(["owner=payments"]));
+}
+
+#[test]
+fn test_playwright_flaky_keeps_stack_from_stack_trace_child() {
+    let report = parse_and_check(&load_fixture("playwright-junit-retries.xml"));
+    let tc = &report["testCases"][0];
+    assert_eq!(tc["status"], "flaky");
+    assert_eq!(tc["retryAttempt"], 1);
+    assert_eq!(tc["errorMessage"], "expect(locator).toHaveText(expected) failed");
+    assert_eq!(
+        tc["errorStack"],
+        "Error: expect(locator).toHaveText(expected) failed\n    at /work/tests/checkout.spec.ts:12:31"
+    );
+}
+
+#[test]
+fn test_playwright_attachment_markers_become_attachments() {
+    let report = parse_and_check(&load_fixture("playwright-junit-retries.xml"));
+    assert_eq!(
+        report["testCases"][0]["attachments"],
+        serde_json::json!([
+            {"name": "trace.zip", "contentType": "application/zip", "path": "test-results/checkout-applies-a-discount-chromium/trace.zip"},
+            {"name": "test-failed-1.png", "contentType": "image/png", "path": "test-results/checkout-applies-a-discount-chromium/test-failed-1.png"}
+        ])
+    );
+    assert_eq!(
+        report["testCases"][2]["attachments"],
+        serde_json::json!([
+            {"name": "test-failed-1.png", "contentType": "image/png", "path": "test-results/checkout-pays-by-card-chromium/test-failed-1.png"},
+            {"name": "video.webm", "contentType": "video/webm", "path": "test-results/checkout-pays-by-card-chromium/video.webm"}
+        ])
+    );
+    assert!(report["testCases"][1].get("attachments").is_none());
+}
+
+#[test]
+fn test_playwright_rerun_error_stays_failed_with_final_error() {
+    let report = parse_and_check(&load_fixture("playwright-junit-retries.xml"));
+    let tc = &report["testCases"][2];
+    assert_eq!(tc["status"], "failed");
+    assert_eq!(tc["retryAttempt"], 1);
+    assert_eq!(tc["errorMessage"], "page.click: Timeout 5000ms exceeded.");
+    assert_eq!(report["summary"]["flaky"], 1);
+    assert_eq!(report["summary"]["passed"], 1);
+    assert_eq!(report["summary"]["failed"], 1);
+}
+
+#[test]
+fn test_suite_level_system_out_is_not_a_testcase() {
+    let xml = r#"<testsuite name="s"><testcase name="a" classname="s"/><system-out>[[ATTACHMENT|x.png]]</system-out></testsuite>"#;
+    let report = parse_and_check(xml);
+    assert_eq!(report["summary"]["total"], 1);
+    assert!(report["testCases"][0].get("attachments").is_none());
+}

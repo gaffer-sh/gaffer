@@ -377,6 +377,7 @@ mod tests {
             worker_index: None,
             variant: None,
             attachments: Vec::new(),
+            tags: Vec::new(),
         };
         let result = convert_test_case(tc);
         assert_eq!(result.status, "failed");
@@ -402,6 +403,7 @@ mod tests {
             worker_index: None,
             variant: None,
             attachments: Vec::new(),
+            tags: Vec::new(),
         };
         let result = convert_test_case(tc);
         assert_eq!(result.status, "passed");

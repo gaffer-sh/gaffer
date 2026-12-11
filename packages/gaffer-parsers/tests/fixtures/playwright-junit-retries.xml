@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites id="" name="" tests="3" failures="1" skipped="0" errors="0" time="4.512">
+<testsuite name="checkout.spec.ts" timestamp="2026-12-01T10:00:00.000Z" hostname="chromium" tests="3" failures="1" skipped="0" time="4.2" errors="0">
+<testcase name="checkout › applies a discount" classname="checkout.spec.ts" time="1.1">
+<properties>
+<property name="issue" value="GAF-785">
+</property>
+<property name="slow" value="">
+</property>
+</properties>
+<system-out>
+<![CDATA[
+[[ATTACHMENT|test-results/checkout-applies-a-discount-chromium/trace.zip]]
+]]>
+</system-out>
+<flakyFailure message="expect(locator).toHaveText(expected) failed" type="expect.toHaveText" time="1.3">
+<stackTrace>
+<![CDATA[Error: expect(locator).toHaveText(expected) failed
+    at /work/tests/checkout.spec.ts:12:31]]>
+</stackTrace>
+<system-out>
+<![CDATA[
+[[ATTACHMENT|test-results/checkout-applies-a-discount-chromium/test-failed-1.png]]
+]]>
+</system-out>
+</flakyFailure>
+</testcase>
+<testcase name="checkout › shows the total" classname="checkout.spec.ts" time="0.9">
+</testcase>
+<testcase name="checkout › pays by card" classname="checkout.spec.ts" time="1.5">
+<properties>
+<property name="owner" value="payments">
+</property>
+</properties>
+<system-out>
+<![CDATA[charging card
+[[ATTACHMENT|test-results/checkout-pays-by-card-chromium/test-failed-1.png]]
+
+[[ATTACHMENT|test-results/checkout-pays-by-card-chromium/video.webm]]
+]]>
+</system-out>
+<system-err>
+<![CDATA[
+Warning: attachment test-results/checkout-pays-by-card-chromium/trace.zip is missing]]>
+</system-err>
+<rerunError message="page.click: Timeout 5000ms exceeded." type="TimeoutError" time="1.6">
+<stackTrace>
+<![CDATA[TimeoutError: page.click: Timeout 5000ms exceeded.
+    at /work/tests/checkout.spec.ts:30:16]]>
+</stackTrace>
+</rerunError>
+<error message="page.click: Timeout 5000ms exceeded." type="TimeoutError">
+<![CDATA[  1) [chromium] › checkout.spec.ts:28:7 › checkout › pays by card
+
+    TimeoutError: page.click: Timeout 5000ms exceeded.
+]]>
+</error>
+</testcase>
+</testsuite>
+</testsuites>

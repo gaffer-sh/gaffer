@@ -57,10 +57,14 @@ pub struct TestCase {
     /// The Playwright project the test ran in. Other formats leave it None.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
-    /// Files the test attached (trace, screenshot, video), from its last attempt.
-    /// Only Playwright JSON populates this.
+    /// Files the test attached (trace, screenshot, video). Playwright JSON keeps
+    /// the last attempt's; JUnit keeps every `[[ATTACHMENT|path]]` in the testcase.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// Labels the format attaches to the test. JUnit testcase `<property>`
+    /// elements become `name=value`, or `name` when the value is empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// A file a test attached, at the path the reporter wrote (often an absolute
