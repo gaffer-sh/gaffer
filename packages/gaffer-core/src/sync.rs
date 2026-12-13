@@ -88,6 +88,9 @@ pub struct IngestTest {
     pub retry_count: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flaky: Option<bool>,
+    /// The Playwright project. The server strips the matching ` [variant]` suffix from the name before keying.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 /// Build an IngestPayload from a completed run's data in the database. `ci` is not
@@ -122,6 +125,7 @@ pub fn build_ingest_payload(
             error: t.error,
             retry_count: t.retry_count,
             flaky: t.flaky,
+            variant: t.variant,
         })
         .collect();
 
@@ -699,6 +703,7 @@ mod tests {
                 flaky: None,
                 suite: None,
                 line: None,
+                variant: None,
             },
         )
         .unwrap();
@@ -743,6 +748,7 @@ mod tests {
             error: None,
             retry_count: None,
             flaky: None,
+            variant: None,
         }).unwrap();
         let summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 1.0 };
         db.finish_run("run-1", &summary, "2026-02-22T10:00:01Z").unwrap();
@@ -754,6 +760,42 @@ mod tests {
         assert_eq!(test["fullName"], "tests.test_bar.TestX > test_a");
         assert_eq!(test["suite"], "tests.test_bar.TestX");
         assert_eq!(test["line"], 7);
+    }
+
+    /// The `tests` a `gaffer test` upload sends for a Playwright JSON report.
+    fn playwright_ingest_tests(report: &str) -> serde_json::Value {
+        let (db, _dir) = test_db();
+        let metadata = RunMetadata { branch: None, commit: None, ci_provider: None, framework: "playwright".to_string(), dirty: None };
+        db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z").unwrap();
+        let parsed = crate::parsers::parse_report(std::path::Path::new("results.json"), report).unwrap();
+        for test in &parsed.tests {
+            db.insert_test("run-1", test).unwrap();
+        }
+        let summary = RunSummary { total: 0, passed: 0, failed: 0, skipped: 0, duration: 0.0 };
+        db.finish_run("run-1", &summary, "2026-02-22T10:00:01Z").unwrap();
+        let payload = build_ingest_payload(&db, "run-1", &summary, CiContext::default()).unwrap();
+        serde_json::to_value(&payload).unwrap()["tests"].clone()
+    }
+
+    /// The dashboard's `test-key.spec.ts` reads the same fixtures, so CLI and file uploads share a key (GAF-800).
+    #[test]
+    fn build_ingest_payload_sends_the_playwright_project_as_variant() {
+        for projects in ["one", "two"] {
+            let report = std::fs::read_to_string(format!(
+                "{}/../gaffer-parsers/tests/fixtures/playwright-json-variant-{projects}-project.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let expected: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(format!(
+                    "{}/tests/fixtures/ingest-playwright-variant-{projects}-project.json",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(playwright_ingest_tests(&report), expected, "{projects} project(s)");
+        }
     }
 
     #[test]
@@ -812,6 +854,7 @@ mod tests {
                 full_name: "test_a".to_string(),
                 suite: None,
                 line: None,
+                variant: None,
             }],
             coverage: None,
         };
@@ -875,6 +918,7 @@ mod tests {
             flaky: None,
             suite: None,
             line: None,
+            variant: None,
         }).unwrap();
 
         let summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 100.0 };

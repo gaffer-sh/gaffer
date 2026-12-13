@@ -850,6 +850,7 @@ mod tests {
                 flaky: None,
                 suite: None,
                 line: None,
+                variant: None,
             },
         )
         .unwrap();
@@ -866,6 +867,7 @@ mod tests {
                 flaky: Some(false),
                 suite: None,
                 line: None,
+                variant: None,
             },
         )
         .unwrap();
@@ -945,6 +947,7 @@ mod tests {
                 flaky: None,
                 suite: None,
                 line: None,
+                variant: None,
             },
         )
         .unwrap();
@@ -1022,6 +1025,7 @@ mod tests {
                     flaky: None,
                     suite: None,
                     line: None,
+                    variant: None,
                 },
             )
             .unwrap();
@@ -1038,6 +1042,7 @@ mod tests {
                     flaky: None,
                     suite: None,
                     line: None,
+                    variant: None,
                 },
             )
             .unwrap();
@@ -1080,6 +1085,7 @@ mod tests {
                 flaky: None,
                 suite: None,
                 line: None,
+                variant: None,
             },
         )
         .unwrap();
@@ -1151,6 +1157,7 @@ mod tests {
                     flaky: None,
                     suite: None,
                     line: None,
+                    variant: None,
                 },
             )
             .unwrap();
@@ -1273,6 +1280,7 @@ mod tests {
                     flaky: None,
                     suite: None,
                     line: None,
+                    variant: None,
                 },
             )
             .unwrap();
@@ -1587,6 +1595,7 @@ mod tests {
             flaky: Some(false),
             suite: None,
             line: None,
+            variant: None,
         }).unwrap();
         // Retry: passed
         core.record_test(&run_id, &TestEvent {
@@ -1599,6 +1608,7 @@ mod tests {
             flaky: Some(true),
             suite: None,
             line: None,
+            variant: None,
         }).unwrap();
         let run_summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 150.0 };
         core.end_run(&run_id, &run_summary).unwrap();
@@ -1642,6 +1652,7 @@ mod tests {
                 flaky: None,
                 suite: None,
                 line: None,
+                variant: None,
             })
             .collect();
         for e in &events {

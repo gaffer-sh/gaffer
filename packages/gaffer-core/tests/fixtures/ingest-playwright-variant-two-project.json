@@ -1,0 +1,46 @@
+[
+  {
+    "durationMs": 1.0,
+    "filePath": "variant.spec.ts",
+    "flaky": false,
+    "fullName": "variant.spec.ts > top level check [chromium]",
+    "line": 9,
+    "name": "variant.spec.ts > top level check [chromium]",
+    "retryCount": 0,
+    "status": "passed",
+    "variant": "chromium"
+  },
+  {
+    "durationMs": 1.0,
+    "filePath": "variant.spec.ts",
+    "flaky": false,
+    "fullName": "variant.spec.ts > top level check [webkit]",
+    "line": 9,
+    "name": "variant.spec.ts > top level check [webkit]",
+    "retryCount": 0,
+    "status": "passed",
+    "variant": "webkit"
+  },
+  {
+    "durationMs": 2.0,
+    "filePath": "variant.spec.ts",
+    "flaky": false,
+    "fullName": "variant.spec.ts > Math > adds numbers [chromium]",
+    "line": 4,
+    "name": "variant.spec.ts > Math > adds numbers [chromium]",
+    "retryCount": 0,
+    "status": "passed",
+    "variant": "chromium"
+  },
+  {
+    "durationMs": 2.0,
+    "filePath": "variant.spec.ts",
+    "flaky": false,
+    "fullName": "variant.spec.ts > Math > adds numbers [webkit]",
+    "line": 4,
+    "name": "variant.spec.ts > Math > adds numbers [webkit]",
+    "retryCount": 0,
+    "status": "passed",
+    "variant": "webkit"
+  }
+]

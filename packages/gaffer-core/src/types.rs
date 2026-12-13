@@ -97,6 +97,8 @@ pub struct TestEvent {
     pub retry_count: Option<i32>,
     /// Whether the framework detected this as flaky (passed after retry)
     pub flaky: Option<bool>,
+    /// The Playwright project; uploaded as `variant` so the server keys the test as a file upload would
+    pub variant: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

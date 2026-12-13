@@ -56,6 +56,7 @@ const MIGRATION_003: &str = include_str!("migrations/003_test_identity.sql");
 const MIGRATION_004: &str = include_str!("migrations/004_run_status_check.sql");
 const MIGRATION_005: &str = include_str!("migrations/005_run_dirty.sql");
 const MIGRATION_006: &str = include_str!("migrations/006_failure_verdict.sql");
+const MIGRATION_007: &str = include_str!("migrations/007_test_variant.sql");
 
 /// How long a connection waits on another `gaffer` process's write lock before
 /// returning SQLITE_BUSY (two `gaffer test` runs in one checkout).
@@ -142,6 +143,9 @@ impl Database {
         if version < 6 {
             self.apply_additive_migration(MIGRATION_006)?;
         }
+        if version < 7 {
+            self.apply_additive_migration(MIGRATION_007)?;
+        }
 
         Ok(())
     }
@@ -209,8 +213,8 @@ impl Database {
     /// Optional fields (retry_count, flaky) default to 0/false when None.
     pub fn insert_test(&self, run_id: &str, test: &TestEvent) -> Result<(), rusqlite::Error> {
         self.conn.execute(
-            "INSERT INTO test_executions (run_id, name, status, duration_ms, file_path, error_message, retry_count, flaky, suite, line)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO test_executions (run_id, name, status, duration_ms, file_path, error_message, retry_count, flaky, suite, line, variant)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 run_id,
                 test.name,
@@ -222,6 +226,7 @@ impl Database {
                 test.flaky.unwrap_or(false),
                 test.suite,
                 test.line,
+                test.variant,
             ],
         )?;
         Ok(())
@@ -510,7 +515,7 @@ impl Database {
         run_id: &str,
     ) -> Result<Vec<TestEvent>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT name, status, duration_ms, file_path, error_message, retry_count, flaky, suite, line
+            "SELECT name, status, duration_ms, file_path, error_message, retry_count, flaky, suite, line, variant
              FROM test_executions WHERE run_id = ?1",
         )?;
 
@@ -525,6 +530,7 @@ impl Database {
                 flaky: row.get(6)?,
                 suite: row.get(7)?,
                 line: row.get(8)?,
+                variant: row.get(9)?,
             })
         })?;
 
@@ -976,6 +982,7 @@ mod tests {
             flaky: None,
             suite: None,
             line: None,
+            variant: None,
         }
     }
 
@@ -1083,6 +1090,31 @@ mod tests {
         assert_eq!(stored[0].line, None);
     }
 
+    #[test]
+    fn migration_007_adds_variant_to_a_version_6_database_and_keeps_its_rows() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.insert_run("run-1", &sample_metadata(), "2026-02-22T10:00:00Z").unwrap();
+            db.insert_test("run-1", &sample_test("old", status::PASSED, 1.0)).unwrap();
+            db.conn
+                .execute_batch(
+                    "ALTER TABLE test_executions DROP COLUMN variant;
+                     DELETE FROM schema_version WHERE version >= 7;",
+                )
+                .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        db.insert_test("run-1", &TestEvent { variant: Some("webkit".to_string()), ..sample_test("new", status::PASSED, 1.0) }).unwrap();
+
+        let stored = db.get_test_executions_for_run("run-1").unwrap();
+        assert_eq!(stored[0].name, "old");
+        assert_eq!(stored[0].variant, None);
+        assert_eq!(stored[1].variant.as_deref(), Some("webkit"));
+    }
+
     fn test_runs_columns(db: &Database) -> Vec<String> {
         let mut stmt = db.conn.prepare("SELECT name FROM pragma_table_info('test_runs')").unwrap();
         stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
@@ -1129,7 +1161,7 @@ mod tests {
             .conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         // Foreign keys are back on, so deleting a run still cascades.
         db.conn.execute("DELETE FROM test_runs WHERE id = 'done'", []).unwrap();
         assert_eq!(db.get_test_count("done").unwrap(), 0);
@@ -1339,6 +1371,7 @@ mod tests {
             flaky: Some(true),
             suite: None,
             line: None,
+            variant: None,
         };
         db.insert_test("run-1", &test).unwrap();
 
@@ -1373,6 +1406,7 @@ mod tests {
             flaky: None,
             suite: None,
             line: None,
+            variant: None,
         };
         db.insert_test("run-1", &test).unwrap();
 

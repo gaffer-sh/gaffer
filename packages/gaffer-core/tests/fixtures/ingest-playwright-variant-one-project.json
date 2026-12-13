@@ -1,0 +1,24 @@
+[
+  {
+    "durationMs": 1.0,
+    "filePath": "variant.spec.ts",
+    "flaky": false,
+    "fullName": "variant.spec.ts > top level check",
+    "line": 9,
+    "name": "variant.spec.ts > top level check",
+    "retryCount": 0,
+    "status": "passed",
+    "variant": "chromium"
+  },
+  {
+    "durationMs": 2.0,
+    "filePath": "variant.spec.ts",
+    "flaky": false,
+    "fullName": "variant.spec.ts > Math > adds numbers",
+    "line": 4,
+    "name": "variant.spec.ts > Math > adds numbers",
+    "retryCount": 0,
+    "status": "passed",
+    "variant": "chromium"
+  }
+]

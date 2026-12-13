@@ -92,6 +92,7 @@ fn convert_test_case(tc: gaffer_parsers::types::TestCase) -> TestEvent {
         error: tc.error_message,
         retry_count: tc.retry_attempt.map(|r| r as i32),
         flaky,
+        variant: tc.variant,
     }
 }
 
