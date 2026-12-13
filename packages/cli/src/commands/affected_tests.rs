@@ -226,30 +226,112 @@ pub(crate) fn build_run_argv(
         framework::Framework::Jest(_) => (vec![pkg_mgr, "jest".into()], "jest"),
         framework::Framework::Mocha(_) => (vec![pkg_mgr, "mocha".into()], "mocha"),
         framework::Framework::Pytest(_) => (vec!["pytest".into()], "pytest"),
-        // Go needs package paths, not file paths — best effort.
         framework::Framework::Go => (vec!["go".into(), "test".into()], "go"),
         framework::Framework::Rspec => (vec!["rspec".into()], "rspec"),
-        framework::Framework::DotNet(_) => {
-            (vec!["dotnet".into(), "test".into(), "--filter".into()], "dotnet")
-        }
+        framework::Framework::DotNet(_) => (vec!["dotnet".into(), "test".into()], "dotnet"),
         framework::Framework::CargoTest => (vec!["cargo".into(), "test".into()], "cargo"),
         framework::Framework::PHPUnit(_) => (vec!["phpunit".into()], "phpunit"),
     };
 
     if whole_suite {
-        match fw {
-            framework::Framework::Go => argv.push("./...".into()),
-            framework::Framework::DotNet(_) => {
-                argv.pop(); // `--filter` takes the file list
-            }
-            _ => {}
+        if let framework::Framework::Go = fw {
+            argv.push("./...".into());
         }
     } else {
-        argv.extend(affected.iter().map(|a| a.test_file.clone()));
+        let files = affected
+            .iter()
+            .map(|a| relative(project_root, &a.test_file));
+        match fw {
+            framework::Framework::Go => argv.extend(go_packages(files)),
+            framework::Framework::CargoTest => argv.extend(cargo_test_targets(project_root, files)),
+            framework::Framework::DotNet(_) => argv.extend(dotnet_project(project_root, files)),
+            _ => argv.extend(affected.iter().map(|a| a.test_file.clone())),
+        }
     }
     (Some(argv), Some(name.to_string()))
 }
 
+fn relative<'a>(project_root: &Path, file: &'a str) -> &'a Path {
+    let path = Path::new(file);
+    path.strip_prefix(project_root).unwrap_or(path)
+}
+
+/// `go test` takes packages: each test file's directory as `./<dir>`, deduplicated.
+fn go_packages<'a>(files: impl Iterator<Item = &'a Path>) -> Vec<String> {
+    let mut pkgs: Vec<String> = Vec::new();
+    for file in files {
+        let dir = file.parent().unwrap_or(Path::new(""));
+        let pkg = if dir.as_os_str().is_empty() {
+            ".".to_string()
+        } else {
+            format!("./{}", dir.display())
+        };
+        if !pkgs.contains(&pkg) {
+            pkgs.push(pkg);
+        }
+    }
+    pkgs
+}
+
+/// `--test <stem>` per integration-test target (`<crate root>/tests/<stem>.rs`). Empty,
+/// so the whole suite runs, when any file is a unit test or a nested `tests/` module.
+fn cargo_test_targets<'a>(
+    project_root: &Path,
+    files: impl Iterator<Item = &'a Path>,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    for file in files {
+        let in_tests_dir = file.parent().is_some_and(|tests| {
+            tests.file_name().is_some_and(|d| d == "tests")
+                && tests
+                    .parent()
+                    .is_some_and(|krate| project_root.join(krate).join("Cargo.toml").is_file())
+        });
+        let stem = match file.file_stem() {
+            Some(stem) if in_tests_dir && file.extension().is_some_and(|e| e == "rs") => {
+                stem.to_string_lossy().into_owned()
+            }
+            _ => return Vec::new(),
+        };
+        if !args.contains(&stem) {
+            args.extend(["--test".to_string(), stem]);
+        }
+    }
+    args
+}
+
+/// The one test project (nearest directory with a `*.csproj`) holding every file.
+/// Empty, so the whole suite runs, when the files span projects or have none.
+fn dotnet_project<'a>(project_root: &Path, files: impl Iterator<Item = &'a Path>) -> Vec<String> {
+    let has_csproj = |dir: &Path| {
+        std::fs::read_dir(project_root.join(dir)).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|x| x == "csproj"))
+        })
+    };
+    let mut project: Option<&Path> = None;
+    for file in files {
+        let found = file
+            .parent()
+            .and_then(|dir| dir.ancestors().find(|d| has_csproj(d)));
+        match (found, project) {
+            (None, _) => return Vec::new(),
+            (Some(dir), Some(seen)) if dir != seen => return Vec::new(),
+            (Some(dir), _) => project = Some(dir),
+        }
+    }
+    project
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                ".".into()
+            } else {
+                dir.display().to_string()
+            }
+        })
+        .into_iter()
+        .collect()
+}
 
 fn print_human(result: &AffectedTestsResult) {
     if result.affected.is_empty() {
@@ -331,6 +413,119 @@ mod tests {
 
         assert!(!result.truncated);
         assert_eq!(result.total_matches, 1);
-        assert_eq!(result.run_command.as_deref(), Some("pnpm vitest src/auth.test.ts"));
+        assert_eq!(
+            result.run_command.as_deref(),
+            Some("pnpm vitest src/auth.test.ts")
+        );
+    }
+
+    fn tests_for(files: &[&str]) -> Vec<gaffer_core::types::AffectedTest> {
+        files
+            .iter()
+            .map(|f| gaffer_core::types::AffectedTest {
+                test_file: (*f).to_string(),
+                confidence: 1.0,
+                strategy: "test".into(),
+                source_file: (*f).to_string(),
+                signals: vec![],
+            })
+            .collect()
+    }
+
+    fn argv_for(root: &Path, fw: framework::Framework, files: &[&str]) -> Vec<String> {
+        build_run_argv(root, &[fw], &tests_for(files), false)
+            .0
+            .unwrap()
+    }
+
+    #[test]
+    fn go_runs_the_affected_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let argv = argv_for(
+            dir.path(),
+            framework::Framework::Go,
+            &[
+                "pkg/a/x_test.go",
+                "pkg/a/y_test.go",
+                "root_test.go",
+                "cmd/b_test.go",
+            ],
+        );
+        assert_eq!(argv, ["go", "test", "./pkg/a", ".", "./cmd"]);
+    }
+
+    #[test]
+    fn cargo_runs_each_integration_test_target() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("packages/cli")).unwrap();
+        fs::write(dir.path().join("packages/cli/Cargo.toml"), "").unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        let argv = argv_for(
+            dir.path(),
+            framework::Framework::CargoTest,
+            &[
+                "packages/cli/tests/integration_affected.rs",
+                "tests/smoke.rs",
+                "tests/smoke.rs",
+            ],
+        );
+        assert_eq!(
+            argv,
+            [
+                "cargo",
+                "test",
+                "--test",
+                "integration_affected",
+                "--test",
+                "smoke"
+            ]
+        );
+    }
+
+    #[test]
+    fn cargo_runs_the_whole_suite_for_inline_or_nested_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Cargo.toml"), "").unwrap();
+        for files in [
+            &["tests/smoke.rs", "src/lib.rs"][..],
+            &["tests/helpers/mod.rs"][..],
+            &["src/foo/tests/bar.rs"][..],
+        ] {
+            let argv = argv_for(dir.path(), framework::Framework::CargoTest, files);
+            assert_eq!(argv, ["cargo", "test"]);
+        }
+    }
+
+    #[test]
+    fn dotnet_runs_the_one_test_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("tests/Api.Tests/Auth")).unwrap();
+        fs::write(root.join("tests/Api.Tests/Api.Tests.csproj"), "").unwrap();
+        let fw = framework::Framework::DotNet(root.join("tests/Api.Tests/Api.Tests.csproj"));
+        let argv = argv_for(
+            root,
+            fw,
+            &[
+                "tests/Api.Tests/Auth/LoginTests.cs",
+                "tests/Api.Tests/UserTests.cs",
+            ],
+        );
+        assert_eq!(argv, ["dotnet", "test", "tests/Api.Tests"]);
+    }
+
+    #[test]
+    fn dotnet_runs_the_whole_suite_across_projects_or_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for p in ["A.Tests", "B.Tests"] {
+            fs::create_dir_all(root.join(p)).unwrap();
+            fs::write(root.join(format!("{p}/{p}.csproj")), "").unwrap();
+        }
+        fs::create_dir_all(root.join("loose")).unwrap();
+        let fw = || framework::Framework::DotNet(root.join("A.Tests/A.Tests.csproj"));
+        for files in [&["A.Tests/X.cs", "B.Tests/Y.cs"][..], &["loose/Z.cs"][..]] {
+            assert_eq!(argv_for(root, fw(), files), ["dotnet", "test"]);
+        }
     }
 }
