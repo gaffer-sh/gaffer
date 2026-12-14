@@ -48,9 +48,17 @@ impl Parser for PlaywrightJsonParser {
         }
 
         // A global setup, file load or worker teardown error fails the run outside any test, and
-        // Playwright puts it only in errors[], so record each as a failed case (GAF-740).
-        let global_failures = report.errors.len();
-        test_cases.extend(report.errors.iter().enumerate().map(|(i, error)| {
+        // Playwright puts it only in errors[], so record each as a failed case (GAF-740). The
+        // maxFailures stop notice shares that array but is not a failure (GAF-952). "No tests found"
+        // is only a failure when no other error explains it (GAF-996).
+        let mut global_errors: Vec<&PlaywrightErrorMessage> = report.errors.iter()
+            .filter(|e| !is_max_failures_notice(&strip_ansi(&e.message)))
+            .collect();
+        if global_errors.iter().any(|e| !is_no_tests_found(&e.message)) {
+            global_errors.retain(|e| !is_no_tests_found(&e.message));
+        }
+        let global_failures = global_errors.len();
+        test_cases.extend(global_errors.iter().copied().enumerate().map(|(i, error)| {
             global_error_case(i, error, &report.config.root_dir)
         }));
 
@@ -74,12 +82,12 @@ impl Parser for PlaywrightJsonParser {
             "startTime": report.stats.start_time,
         });
 
-        if !report.errors.is_empty() {
-            let error_messages: Vec<&str> = report.errors.iter()
+        if !global_errors.is_empty() {
+            let error_messages: Vec<&str> = global_errors.iter()
                 .map(|e| e.message.as_str())
                 .collect();
             metadata["globalErrors"] = serde_json::json!({
-                "count": report.errors.len(),
+                "count": global_errors.len(),
                 "messages": error_messages,
             });
         }
@@ -114,10 +122,12 @@ fn pick_git_commit(metadata: &serde_json::Value) -> Option<serde_json::Value> {
 }
 
 /// One failed case for a top-level error, named after the file it points at (relative to the
-/// report's rootDir, as Playwright writes spec files), or "Global error" when it has no location.
+/// report's rootDir, as Playwright writes spec files), or "Global error" when it names no file.
 fn global_error_case(index: usize, error: &PlaywrightErrorMessage, root_dir: &str) -> TestCase {
     let location = error.location.as_ref().filter(|l| !l.file.is_empty());
-    let file = location.map(|l| relative_path(root_dir, &l.file));
+    let file = location.map(|l| l.file.clone())
+        .or_else(|| esm_importer(&strip_ansi(&error.message)))
+        .map(|f| relative_path(root_dir, &f));
     let name = file.clone().unwrap_or_else(|| "Global error".to_string());
     TestCase {
         id: format!("global-error-{}", index + 1),
@@ -126,8 +136,8 @@ fn global_error_case(index: usize, error: &PlaywrightErrorMessage, root_dir: &st
         suite: None,
         status: TestStatus::Failed,
         duration_ms: None,
-        error_message: Some(error.message.clone()),
-        error_stack: error.stack.clone(),
+        error_message: Some(strip_ansi(&error.message)),
+        error_stack: error.stack.as_deref().map(strip_ansi),
         file_path: file,
         line: location.and_then(|l| l.line),
         retry_attempt: None,
@@ -137,6 +147,51 @@ fn global_error_case(index: usize, error: &PlaywrightErrorMessage, root_dir: &st
         attachments: Vec::new(),
         tags: Vec::new(),
     }
+}
+
+/// Playwright's dispatcher writes `Testing stopped early after ${maxFailures} maximum allowed
+/// failures.` to errors[] when a run hits its failure limit.
+fn is_max_failures_notice(message: &str) -> bool {
+    message
+        .strip_prefix("Testing stopped early after ")
+        .and_then(|rest| rest.strip_suffix(" maximum allowed failures."))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Playwright writes `Error: No tests found` when no spec loaded or none matched.
+fn is_no_tests_found(message: &str) -> bool {
+    strip_ansi(message).trim() == "Error: No tests found"
+}
+
+/// The file in Node's ESM load error, which Playwright writes with no location:
+/// `Error: Cannot find module|package '<x>' imported from <file>`.
+fn esm_importer(message: &str) -> Option<String> {
+    let line = message.lines().next()?;
+    let rest = line.strip_prefix("Error: Cannot find module ")
+        .or_else(|| line.strip_prefix("Error: Cannot find package "))?;
+    rest.rsplit_once(" imported from ")
+        .map(|(_, file)| file.trim().to_string())
+        .filter(|file| !file.is_empty())
+}
+
+/// `s` without ANSI CSI sequences (`ESC [ params final`), the colour codes Playwright puts in
+/// top-level error messages.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&c) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// `file` relative to `root`, with `..` segments as Node's `path.relative` gives. A file that

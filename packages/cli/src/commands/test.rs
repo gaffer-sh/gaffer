@@ -54,6 +54,8 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
     let ci_provider = git::detect_ci_provider();
     let mut ci = git::detect_ci_context(ci_provider.as_deref(), shard);
     let dirty = git::detect_dirty();
+    // Not known clean, so flaky detection leaves it out (db::get_historical_test_results).
+    let tree_unknown = commit.is_some() && dirty.is_none();
 
     // 2. Initialize gaffer-core
     let core = Arc::new(GafferCore::new(GafferConfig {
@@ -293,6 +295,9 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
         &all_tests,
     );
     debug_timing!("[gaffer] Classification: {:.1}ms", classify_start.elapsed().as_secs_f64() * 1000.0);
+    if tree_unknown && failed > 0 {
+        eprintln!("[gaffer] Warning: flaky detection skips this run: git could not tell whether the working tree had uncommitted changes.");
+    }
     // Timed apart: this waits on the server for up to 20 s.
     let label_start = std::time::Instant::now();
     core.label_failures(&run_id, sync_result.as_ref(), &mut classification);

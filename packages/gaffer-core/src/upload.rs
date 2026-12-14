@@ -75,12 +75,15 @@ pub const MAX_MPU_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// 8 * 50 MB part = 400 MB peak in the worst case.
 pub const MPU_PART_CONCURRENCY: usize = 8;
 
-/// Number of times to retry a single HTTP attempt on transient (5xx /
+/// Number of times to retry a single HTTP attempt on transient (5xx / 429 /
 /// network) failure. Exponential backoff between attempts.
 const MAX_RETRIES: usize = 3;
 
 /// Initial backoff. Each subsequent retry doubles.
 const RETRY_BASE_DELAY_MS: u64 = 1_000;
+
+/// Longest `Retry-After` honoured; a server asking for more gets this.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// Wait between asks while the server still receives an earlier attempt of
 /// the same upload (409 `upload_in_progress`, GAF-959).
@@ -1443,14 +1446,14 @@ where
                 }
                 // 4xx: do not retry. Surface as a server error so the CLI can
                 // print the structured failure.
-                if status.is_client_error() {
+                if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
                     return Err(server_error_from_response(label, resp).await);
                 }
                 // 5xx + 429: retry with backoff.
                 if attempt >= MAX_RETRIES {
                     return Err(server_error_from_response(label, resp).await);
                 }
-                let delay = backoff_delay(attempt);
+                let delay = retry_delay(attempt, resp.headers());
                 if debug {
                     eprintln!(
                         "[gaffer] {} returned {}; retrying in {}ms (attempt {}/{})",
@@ -1493,6 +1496,16 @@ fn backoff_delay(attempt: usize) -> Duration {
     Duration::from_millis(RETRY_BASE_DELAY_MS << attempt)
 }
 
+/// The server's `Retry-After` in seconds, capped at `MAX_RETRY_AFTER`, else the
+/// backoff. The HTTP-date form falls back to the backoff (GAF-962).
+fn retry_delay(attempt: usize, headers: &header::HeaderMap) -> Duration {
+    headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map_or_else(|| backoff_delay(attempt), |secs| Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
 /// Map a reqwest transport error into the right `UploadError` variant.
 ///
 /// `is_builder` errors (bad URL, malformed body) are not transient and
@@ -1533,9 +1546,10 @@ async fn server_error_from_response(label: &str, resp: Response) -> UploadError 
     } else {
         "request_rejected"
     };
+    let status_text = if status == 429 { "429, rate limited".to_string() } else { status.to_string() };
     let mut err = UploadError::server(
         kind,
-        format!("{} failed ({}): {}", label, status, message),
+        format!("{} failed ({}): {}", label, status_text, message),
     )
     .with_status(status);
     if let Some(sid) = envelope.upload_session_id {
@@ -2009,6 +2023,20 @@ mod tests {
         let envelope = parse_error_body("413 Payload Too Large");
         assert_eq!(envelope.ceiling, None);
         assert_eq!(envelope.message, "413 Payload Too Large");
+    }
+
+    #[test]
+    fn retry_delay_follows_retry_after_seconds_up_to_the_cap() {
+        let with = |value: &str| {
+            let mut headers = header::HeaderMap::new();
+            headers.insert(header::RETRY_AFTER, value.parse().unwrap());
+            headers
+        };
+        // Third retry: the computed backoff would be 4s.
+        assert_eq!(retry_delay(2, &header::HeaderMap::new()), Duration::from_secs(4));
+        assert_eq!(retry_delay(2, &with("1")), Duration::from_secs(1));
+        assert_eq!(retry_delay(2, &with("60")), Duration::from_secs(30));
+        assert_eq!(retry_delay(2, &with("Wed, 21 Oct 2026 07:28:00 GMT")), Duration::from_secs(4));
     }
 
     #[test]

@@ -375,6 +375,70 @@ async fn upload_in_progress_waits_for_the_replay() {
     assert_eq!(keys[0], keys[1], "the wait must reuse the key: {keys:?}");
 }
 
+/// GAF-962: `Retry-After: 0` makes the retry immediate, where the default backoff waits a second.
+#[tokio::test]
+async fn retries_a_429_after_its_retry_after_then_succeeds() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let report = make_file(&dir, "report.xml", 1024);
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_clone = attempts.clone();
+
+    Mock::given(method("POST"))
+        .and(path("/api/upload"))
+        .respond_with(move |_req: &Request| {
+            if attempts_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                ResponseTemplate::new(429).insert_header("Retry-After", "0")
+            } else {
+                ResponseTemplate::new(200).set_body_json(upload_response_body("upl_throttled"))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let started = std::time::Instant::now();
+    let outcome = upload::run(&[report], &cfg(&server.uri())).await.unwrap();
+    assert_eq!(outcome.upload_session_id, "upl_throttled");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() < Duration::from_millis(800), "waited {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn repeated_429_gives_up_after_the_retry_limit_naming_the_rate_limit() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let report = make_file(&dir, "report.xml", 1024);
+
+    Mock::given(method("POST"))
+        .and(path("/api/upload"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "0"))
+        .expect(4) // the first try and three retries
+        .mount(&server)
+        .await;
+
+    let err = upload::run(&[report], &cfg(&server.uri())).await.unwrap_err();
+    assert!(err.to_string().contains("rate limited"), "got: {err}");
+    assert_eq!(err.exit_code(), 2);
+}
+
+#[tokio::test]
+async fn does_not_retry_a_400() {
+    let server = MockServer::start().await;
+    let dir = TempDir::new().unwrap();
+    let report = make_file(&dir, "report.xml", 1024);
+
+    Mock::given(method("POST"))
+        .and(path("/api/upload"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({ "statusMessage": "Bad tags." })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = upload::run(&[report], &cfg(&server.uri())).await.unwrap_err();
+    assert_eq!(err.kind(), "request_rejected", "got: {:?}", err);
+}
+
 #[tokio::test]
 async fn does_not_retry_on_4xx() {
     let server = MockServer::start().await;

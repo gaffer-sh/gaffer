@@ -36,6 +36,15 @@ fn truncate_ellipsis(s: &str, max_len: usize) -> String {
     format!("{}...", &s[..end])
 }
 
+/// The test name to print after `<file> > `: a vitest JUnit name already starts
+/// with its file (GAF-928), so that prefix is dropped. Stored names keep it.
+fn name_after_file<'a>(file: &str, name: &'a str) -> &'a str {
+    match name.strip_prefix(file).and_then(|rest| rest.strip_prefix(" > ")) {
+        Some(rest) if !rest.is_empty() => rest,
+        _ => name,
+    }
+}
+
 /// Print the main summary line.
 pub fn print_summary(passed: i32, failed: i32, skipped: i32, duration_secs: f64) {
     let mut parts = vec![
@@ -108,7 +117,7 @@ fn flaky_line(t: &FlakyTestResult) -> String {
             plural(t.total_runs as usize, "run")
         )
     };
-    format!("   {} > {}: {}", t.file_path, t.test_name, reason)
+    format!("   {} > {}: {}", t.file_path, name_after_file(&t.file_path, &t.test_name), reason)
 }
 
 /// `flip_rate` in words: switches over reruns of a commit that had an earlier run.
@@ -134,7 +143,8 @@ fn flaky_lines(history: &[FlakyTestResult], failing: &[&ClassifiedFailure]) -> V
     for f in failing {
         let line = history.iter().find(|t| same(f, t)).map(flaky_line).unwrap_or_else(|| {
             let rate = f.flip_rate.map(|r| format!(": {}", flip_rate_words(r))).unwrap_or_default();
-            format!("   {} > {}{}", f.file_path.as_deref().unwrap_or("-"), f.name, rate)
+            let file = f.file_path.as_deref().unwrap_or("-");
+            format!("   {} > {}{}", file, name_after_file(file, &f.name), rate)
         });
         lines.push(format!("{}  {}", line, format!("(failed, source: {})", f.verdict().source).dimmed()));
     }
@@ -225,6 +235,16 @@ pub fn print_sync(result: &SyncResult) {
             format!("Sync: {} failed (will retry)", result.failed).yellow()
         );
     }
+    if result.rate_limited > 0 {
+        eprintln!(
+            "{}",
+            format!(
+                "Sync: {} still queued, the server asked gaffer to slow down (next sync retries)",
+                plural(result.rate_limited as usize, "run")
+            )
+            .yellow()
+        );
+    }
 }
 
 // =============================================================================
@@ -263,7 +283,7 @@ pub fn print_slowest(analysis: &DurationAnalysis) {
             i + 1,
             t.duration_ms,
             t.file_path,
-            t.test_name
+            name_after_file(&t.file_path, &t.test_name)
         );
     }
 }
@@ -358,7 +378,7 @@ pub fn print_failures_search(failures: &[FailureSearchResult]) {
         let file = f.file_path.as_deref().unwrap_or("-");
         let branch = f.branch.as_deref().unwrap_or("-");
 
-        eprintln!("  {} > {}", file, f.name.red());
+        eprintln!("  {} > {}", file, name_after_file(file, &f.name).red());
         if let Some(err) = &f.error_message {
             eprintln!("    {}", truncate_ellipsis(err, 100).dimmed());
         }
@@ -516,7 +536,7 @@ fn classified_line(f: &ClassifiedFailure) -> String {
     }
     details.push(format!("source: {}", verdict.source));
     let file = f.file_path.as_deref().unwrap_or("-");
-    format!("   {} > {}  {}", file, f.name, format!("({})", details.join(", ")).dimmed())
+    format!("   {} > {}  {}", file, name_after_file(file, &f.name), format!("({})", details.join(", ")).dimmed())
 }
 
 /// Print per-failure error messages and stack traces. Unlike cluster/history
@@ -537,7 +557,7 @@ pub fn print_errors(failures: &[&TestEvent]) {
             "\n  {}  {} > {}",
             "FAIL".red().bold(),
             file,
-            t.name,
+            name_after_file(file, &t.name),
         );
 
         if let Some(error) = &t.error {
@@ -740,5 +760,35 @@ mod tests {
             lines[1],
             "   a.ts > login: failed with different errors on the same commit  (failed, source: local)"
         );
+    }
+
+    #[test]
+    fn name_after_file_drops_only_a_leading_file_prefix() {
+        let file = "tests/f.spec.ts";
+        assert_eq!(name_after_file(file, "tests/f.spec.ts > auth > login"), "auth > login");
+        assert_eq!(name_after_file(file, "auth > login"), "auth > login");
+        assert_eq!(name_after_file(file, "auth > tests/f.spec.ts > login"), "auth > tests/f.spec.ts > login");
+        assert_eq!(name_after_file(file, "tests/g.spec.ts > login"), "tests/g.spec.ts > login");
+        assert_eq!(name_after_file(file, "tests/f.spec.ts"), "tests/f.spec.ts");
+        assert_eq!(name_after_file(file, "tests/f.spec.ts > "), "tests/f.spec.ts > ");
+    }
+
+    #[test]
+    fn flaky_lines_print_a_vitest_file_once() {
+        colored::control::set_override(false);
+        let failing = flaky_failure("tests/f.spec.ts", "tests/f.spec.ts > auth > login", None, false);
+
+        let lines = flaky_lines(&[], &[&failing]);
+
+        assert_eq!(lines[1], "   tests/f.spec.ts > auth > login  (failed, source: local)");
+    }
+
+    #[test]
+    fn classified_line_prints_a_vitest_file_once() {
+        colored::control::set_override(false);
+        let mut failure = flaky_failure("tests/f.spec.ts", "tests/f.spec.ts > auth > login", None, false);
+        failure.classification = FailureClassification::New;
+
+        assert_eq!(classified_line(&failure), "   tests/f.spec.ts > auth > login  (source: local)");
     }
 }

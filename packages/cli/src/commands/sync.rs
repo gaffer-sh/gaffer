@@ -41,7 +41,7 @@ pub fn run(config: &Config, retry_exhausted: bool, purge_exhausted: bool) -> Res
     let result = core.sync().context("Sync failed")?;
     summary::print_sync(&result);
 
-    if result.synced == 0 && result.failed == 0 {
+    if result.synced == 0 && result.failed == 0 && result.rate_limited == 0 {
         eprintln!("No pending uploads to sync.");
     }
 

@@ -56,7 +56,7 @@ impl Parser for SarifParser {
         let mut tools: Vec<FindingsTool> = Vec::new();
         let mut rules: Vec<FindingsRule> = Vec::new();
         let mut seen_rules: HashSet<String> = HashSet::new();
-        let mut findings = Vec::new();
+        let mut found = Vec::new();
 
         for run in raw.runs {
             let tool = FindingsTool {
@@ -74,9 +74,10 @@ impl Parser for SarifParser {
             }
             let lookup = RuleLookup::new(&run.tool);
             for result in run.results.unwrap_or_default() {
-                findings.push(to_finding(result, &lookup, &run.tool.driver.name));
+                found.push(to_finding(result, &lookup, &run.tool.driver.name));
             }
         }
+        let findings = split_shared_starts(found);
 
         Ok(ParseResult::Findings(FindingsReport {
             format: "sarif".to_string(),
@@ -101,7 +102,9 @@ fn schema_mentions_sarif(content: &str) -> bool {
     value().is_some_and(|v| v.to_ascii_lowercase().contains("sarif"))
 }
 
-fn to_finding(result: RawResult, lookup: &RuleLookup, tool_name: &str) -> Finding {
+/// Returns the finding and, for a `g1:` one, the end-inclusive hash that
+/// [`split_shared_starts`] swaps in when a narrower match shares its start.
+fn to_finding(result: RawResult, lookup: &RuleLookup, tool_name: &str) -> (Finding, Option<String>) {
     let (rule_id, rule) = lookup.resolve(&result);
     let level = result
         .level
@@ -119,16 +122,41 @@ fn to_finding(result: RawResult, lookup: &RuleLookup, tool_name: &str) -> Findin
             .suppressions
             .iter()
             .all(|s| s.status.as_deref() != Some("rejected"));
-    Finding {
-        fingerprint: fingerprint(result.partial_fingerprints.as_ref(), &rule_id, location.as_ref()),
+    // The fingerprint hashes the still-encoded uri so stored findings keep their identity.
+    let fingerprint = fingerprint(result.partial_fingerprints.as_ref(), &rule_id, location.as_ref());
+    let split = fingerprint.starts_with("g1:").then(|| split_fingerprint(&rule_id, location.as_ref()));
+    let finding = Finding {
+        fingerprint,
         message: message(&result.message, rule),
         rule_id,
         tool_name: tool_name.to_string(),
         level,
-        location,
+        location: location.map(|l| FindingLocation { uri: percent_decode(&l.uri), ..l }),
         partial_fingerprints: result.partial_fingerprints,
         suppressed,
+    };
+    (finding, split)
+}
+
+/// Nested matches (ast-grep, Semgrep) share a start, so their `g1:` hashes
+/// collide. In each group the results with the smallest end keep the
+/// start-only hash and the wider ones take the end-inclusive hash, so a
+/// finding keeps its identity when a nested sibling comes or goes.
+fn split_shared_starts(found: Vec<(Finding, Option<String>)>) -> Vec<Finding> {
+    let mut narrowest: HashMap<String, (u32, u32)> = HashMap::new();
+    for (f, _) in found.iter().filter(|(_, split)| split.is_some()) {
+        let end = end_of(f.location.as_ref());
+        narrowest.entry(f.fingerprint.clone()).and_modify(|e| *e = (*e).min(end)).or_insert(end);
     }
+    found
+        .into_iter()
+        .map(|(mut f, split)| {
+            if let Some(split) = split.filter(|_| narrowest[&f.fingerprint] < end_of(f.location.as_ref())) {
+                f.fingerprint = split;
+            }
+            f
+        })
+        .collect()
 }
 
 /// `text`, else `markdown`, else the rule's short description. `{0}`-style
@@ -156,13 +184,28 @@ fn fingerprint(
     if let Some(hash) = partial.and_then(|p| p.get(LINE_HASH_KEY)) {
         return format!("s1:{hash}");
     }
+    format!("g1:{:016x}", fnv1a_64(fallback_key(rule_id, location).as_bytes()))
+}
+
+/// End line and end column, a missing one as 0.
+fn end_of(location: Option<&FindingLocation>) -> (u32, u32) {
+    location.map_or((0, 0), |l| (l.end_line.unwrap_or(0), l.end_column.unwrap_or(0)))
+}
+
+/// The `g1:` key plus the end from [`end_of`].
+fn split_fingerprint(rule_id: &str, location: Option<&FindingLocation>) -> String {
+    let (end_line, end_column) = end_of(location);
+    let key = format!("{}\0{end_line}\0{end_column}", fallback_key(rule_id, location));
+    format!("g1:{:016x}", fnv1a_64(key.as_bytes()))
+}
+
+fn fallback_key(rule_id: &str, location: Option<&FindingLocation>) -> String {
     let num = |n: Option<u32>| n.map(|v| v.to_string()).unwrap_or_default();
     let (uri, line, column) = match location {
         Some(l) => (l.uri.as_str(), num(l.start_line), num(l.start_column)),
         None => ("", String::new(), String::new()),
     };
-    let key = format!("{rule_id}\0{uri}\0{line}\0{column}");
-    format!("g1:{:016x}", fnv1a_64(key.as_bytes()))
+    format!("{rule_id}\0{uri}\0{line}\0{column}")
 }
 
 /// FNV-1a, 64-bit. Not cryptographic; it only has to be stable and spread well.
@@ -188,6 +231,31 @@ fn strip_uri(uri: &str) -> String {
         .or_else(|| uri.strip_prefix("./"))
         .unwrap_or(uri)
         .to_string()
+}
+
+/// Decodes `%XX` escapes. A `%` without two hex digits stays as written, `+`
+/// is not a space, and a result that is not UTF-8 returns `uri` unchanged.
+fn percent_decode(uri: &str) -> String {
+    let bytes = uri.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .filter(|h| bytes[i] == b'%' && h.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match hex {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| uri.to_string())
 }
 
 fn summarize(findings: &[Finding]) -> FindingsSummary {

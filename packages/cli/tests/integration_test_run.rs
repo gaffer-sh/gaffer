@@ -208,6 +208,32 @@ fn a_nonzero_exit_with_an_all_pass_report_is_marked_incomplete() {
     assert_eq!(lines[top + 2], "Health: not shown (runner exited 1)", "stderr: {stderr}");
 }
 
+/// GAF-951: a failure on a known commit where git cannot read the tree says flaky detection skips the run.
+#[test]
+fn a_failure_with_an_unreadable_tree_says_flaky_detection_skips_it() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let junit_fail = r#"<?xml version="1.0"?><testsuite name="s" tests="1"><testcase name="a" classname="s"><failure message="boom"/></testcase></testsuite>"#;
+    let output = Command::new(env!("CARGO_BIN_EXE_gaffer"))
+        .current_dir(dir.path())
+        .env_remove("GAFFER_TOKEN")
+        .env("GITHUB_SHA", "abc123")
+        // Inside a git hook these point git at the hook's repo, not the temp dir.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env("XDG_CONFIG_HOME", dir.path())
+        .args(["test", "--data-dir"])
+        .arg(dir.path())
+        .args(["--", "sh", "-c", &format!("mkdir -p test-reports && echo '{junit_fail}' > test-reports/junit.xml && exit 1")])
+        .output()
+        .expect("failed to spawn gaffer");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(UNKNOWN_TREE_WARNING), "stderr: {stderr}");
+}
+
+const UNKNOWN_TREE_WARNING: &str =
+    "[gaffer] Warning: flaky detection skips this run: git could not tell whether the working tree had uncommitted changes.";
+
 /// GAF-713: Ctrl-C (SIGINT) or SIGTERM to the foreground process group records the run
 /// as `interrupted` and passes on the child's exit code (128 + signal).
 #[cfg(unix)]

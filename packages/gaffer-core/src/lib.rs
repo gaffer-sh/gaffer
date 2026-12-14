@@ -188,6 +188,7 @@ impl GafferCore {
                     failed: 0,
                     dashboard_urls: Vec::new(),
                     unmarked: 0,
+                    rate_limited: 0,
                     reports: Vec::new(),
                 });
             }
@@ -1061,6 +1062,40 @@ mod tests {
         assert!(intel.flaky_tests[0].flip_rate > 0.5);
     }
 
+    #[test]
+    fn flaky_detection_skips_runs_whose_tree_state_is_unknown() {
+        // dirty None (git could not read the tree) is not known clean, so it is no flaky evidence.
+        for (dirty, expected) in [(None, 0), (Some(false), 1)] {
+            let (core, _dir) = test_core();
+            for s in [status::PASSED, status::FAILED] {
+                let run_id = core
+                    .start_run(RunMetadata { commit: Some("c1".to_string()), dirty, ..default_metadata() })
+                    .unwrap();
+                let failed = (s == status::FAILED) as i32;
+                core.record_test(
+                    &run_id,
+                    &TestEvent {
+                        name: "t".to_string(),
+                        status: s.to_string(),
+                        duration: 1.0,
+                        file_path: Some("a.ts".to_string()),
+                        error: None,
+                        retry_count: None,
+                        flaky: None,
+                        suite: None,
+                        line: None,
+                        variant: None,
+                    },
+                )
+                .unwrap();
+                core.end_run(&run_id, &RunSummary { total: 1, passed: 1 - failed, failed, skipped: 0, duration: 1.0 })
+                    .unwrap();
+            }
+            let intel = core.get_test_intelligence(None).unwrap();
+            assert_eq!(intel.flaky_tests.len(), expected, "dirty = {dirty:?}");
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Query subcommand tests
     // -----------------------------------------------------------------------
@@ -1690,6 +1725,7 @@ mod tests {
             failed: 0,
             dashboard_urls: Vec::new(),
             unmarked: 0,
+            rate_limited: 0,
             reports: vec![SyncedReport { run_id: run_id.into(), project_id: "prj_1".into(), report_id: "rpt_1".into() }],
         }
     }

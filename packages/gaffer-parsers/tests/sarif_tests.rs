@@ -201,6 +201,91 @@ fn level_defaults_to_warning_without_result_or_rule_level() {
     assert_eq!(r.findings[0].level, FindingLevel::Warning);
 }
 
+fn parse_results(results: &str) -> FindingsReport {
+    let content = format!(r#"{{"version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"t"}}}},"results":[{results}]}}]}}"#);
+    match SarifParser.parse(&content, "a.sarif").unwrap() {
+        ParseResult::Findings(report) => report,
+        other => panic!("Expected Findings, got {other:?}"),
+    }
+}
+
+fn result_at(uri: &str) -> String {
+    format!(r#"{{"ruleId":"x","message":{{"text":"m"}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":"{uri}"}},"region":{{"startLine":3,"startColumn":5}}}}}}]}}"#)
+}
+
+fn uri_of(uri: &str) -> String {
+    parse_results(&result_at(uri)).findings[0].location.as_ref().unwrap().uri.clone()
+}
+
+#[test]
+fn uri_is_percent_decoded() {
+    assert_eq!(uri_of("apps/api/demo/project/%5B...path%5D.get.ts"), "apps/api/demo/project/[...path].get.ts");
+    assert_eq!(uri_of("file:///home/a/my%20file.ts"), "home/a/my file.ts");
+    assert_eq!(uri_of("src/plain.ts"), "src/plain.ts");
+}
+
+#[test]
+fn malformed_or_non_utf8_escapes_are_left_alone() {
+    assert_eq!(uri_of("src/100%.ts"), "src/100%.ts");
+    assert_eq!(uri_of("src/a%zz.ts"), "src/a%zz.ts");
+    assert_eq!(uri_of("src/a%5.ts"), "src/a%5.ts");
+    assert_eq!(uri_of("src/a+b.ts"), "src/a+b.ts");
+    assert_eq!(uri_of("src/a%+5.ts"), "src/a%+5.ts");
+    assert_eq!(uri_of("src/bad%FF.ts"), "src/bad%FF.ts");
+}
+
+#[test]
+fn g1_fingerprint_still_hashes_the_encoded_uri() {
+    // Pinned from origin/main before decoding landed, so stored findings keep their identity.
+    let f = &parse_results(&result_at("./apps/%5Bid%5D.ts")).findings[0];
+    assert_eq!(f.fingerprint, "g1:bd2fd5e9a0c29e08");
+}
+
+fn span(start_line: u32, end_line: u32, end_column: u32, extra: &str) -> String {
+    format!(r#"{{"ruleId":"x","message":{{"text":"m"}},{extra}"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":"src/a.ts"}},"region":{{"startLine":{start_line},"startColumn":5,"endLine":{end_line},"endColumn":{end_column}}}}}}}]}}"#)
+}
+
+fn fingerprints(results: &[String]) -> Vec<String> {
+    parse_results(&results.join(",")).findings.into_iter().map(|f| f.fingerprint).collect()
+}
+
+#[test]
+fn results_sharing_a_start_get_distinct_fingerprints() {
+    let fps = fingerprints(&[span(3, 3, 9, ""), span(3, 4, 2, ""), span(7, 7, 9, "")]);
+    assert_ne!(fps[0], fps[1]);
+    // Pinned from origin/main: a result with a unique start keeps its identity.
+    assert_eq!(fps[2], "g1:1911b0b22846223e");
+}
+
+#[test]
+fn results_identical_in_every_position_keep_the_start_only_hash() {
+    // Pinned from origin/main: "x\0src/a.ts\03\05", the start-only key.
+    let fps = fingerprints(&[span(3, 3, 9, ""), span(3, 3, 9, "")]);
+    assert_eq!(fps, ["g1:f66c0cb214a6a1ea", "g1:f66c0cb214a6a1ea"]);
+}
+
+#[test]
+fn the_narrowest_of_a_nested_pair_keeps_its_identity_from_alone() {
+    let alone = fingerprints(&[span(3, 3, 9, "")]);
+    let pair = fingerprints(&[span(3, 4, 2, ""), span(3, 3, 9, "")]);
+    assert_eq!(pair[1], alone[0]);
+    assert_ne!(pair[0], alone[0]);
+}
+
+#[test]
+fn only_the_wider_matches_at_a_start_get_new_fingerprints() {
+    let fps = fingerprints(&[span(3, 3, 9, ""), span(3, 3, 9, ""), span(3, 4, 2, "")]);
+    assert_eq!(fps[..2], ["g1:f66c0cb214a6a1ea", "g1:f66c0cb214a6a1ea"]);
+    assert_ne!(fps[2], fps[0]);
+}
+
+#[test]
+fn tool_fingerprints_are_not_split_by_end_position() {
+    let tool = r#""partialFingerprints":{"primaryLocationLineHash/v1":"abc:1"},"#;
+    let fps = fingerprints(&[span(3, 3, 9, tool), span(3, 4, 2, tool)]);
+    assert_eq!(fps, ["s1:abc:1", "s1:abc:1"]);
+}
+
 #[test]
 fn invalid_json_is_a_parse_error() {
     let err = SarifParser.parse(r#"{"version":"2.1.0","runs":[{"#, "a.sarif").unwrap_err();

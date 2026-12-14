@@ -5,7 +5,8 @@
 //! This module reads all pending uploads from SQLite and POSTs them to the
 //! `/api/v1/ingest` endpoint. On success, the pending_upload is deleted and
 //! `synced_at` is set on the test run. On failure, the attempt count is
-//! incremented (max 5 retries).
+//! incremented (max 5 retries). A 429 is not a failure: the sync stops and
+//! leaves the rest of the queue for the next sync.
 //!
 //! Each POST carries the local run id as an `Idempotency-Key` header, so a
 //! server that honours it can drop a repeat of a run it already accepted.
@@ -352,6 +353,7 @@ pub fn try_sync(db: &Database, token: &str, api_url: Option<&str>) -> SyncResult
                 failed: 1,
                 dashboard_urls: Vec::new(),
                 unmarked: 0,
+                rate_limited: 0,
                 reports: Vec::new(),
             };
         }
@@ -362,6 +364,7 @@ pub fn try_sync(db: &Database, token: &str, api_url: Option<&str>) -> SyncResult
         failed: 0,
         dashboard_urls: Vec::new(),
         unmarked: 0,
+        rate_limited: 0,
         reports: Vec::new(),
     };
 
@@ -412,6 +415,10 @@ pub fn try_sync(db: &Database, token: &str, api_url: Option<&str>) -> SyncResult
                     let body = response.into_body().read_to_string().unwrap_or_default();
                     result.dashboard_urls.extend(dashboard_url_from_response(api_url, &body));
                     result.reports.extend(synced_report_from_response(&upload.run_id, &body));
+                } else if status == 429 {
+                    // Not a failed attempt: leave this run and the rest queued for the next sync (GAF-962).
+                    result.rate_limited = (payload_count - i) as u32;
+                    break;
                 } else {
                     let body = match response.into_body().read_to_string() {
                         Ok(b) => b,
@@ -635,6 +642,69 @@ mod tests {
         assert_eq!((result.synced, result.failed, result.unmarked), (1, 0, 1));
         // Not recorded as a send failure, so it does not burn a retry.
         assert_eq!(db.get_pending_uploads(MAX_ATTEMPTS).unwrap()[0].attempts, 0);
+    }
+
+    fn db_with_pending_uploads(n: usize) -> (Database, TempDir) {
+        let (db, dir) = test_db();
+        let metadata = RunMetadata {
+            branch: None,
+            commit: None,
+            ci_provider: None,
+            framework: "vitest".to_string(),
+            dirty: None,
+        };
+        for i in 1..=n {
+            let run_id = format!("run-{i}");
+            db.insert_run(&run_id, &metadata, "2026-02-22T10:00:00Z").unwrap();
+            db.insert_pending_upload(&run_id, &format!(r#"{{"runId":"{run_id}"}}"#)).unwrap();
+        }
+        (db, dir)
+    }
+
+    fn throttled() -> (&'static str, String) {
+        ("HTTP/1.1 429 Too Many Requests", r#"{"statusMessage":"Too many requests"}"#.to_string())
+    }
+
+    #[test]
+    fn a_429_leaves_the_whole_queue_queued_without_spending_an_attempt() {
+        let (db, _dir) = db_with_pending_uploads(3);
+        let (base, requests) = mock_ingest("HTTP/1.1 429 Too Many Requests");
+
+        let result = try_sync(&db, "gfr_test", Some(&base));
+
+        assert_eq!((result.synced, result.failed, result.rate_limited), (0, 0, 3));
+        requests.recv().unwrap();
+        assert!(requests.try_recv().is_err(), "only one request is sent");
+        let pending = db.get_pending_uploads(MAX_ATTEMPTS).unwrap();
+        assert_eq!(pending.iter().map(|p| p.attempts).collect::<Vec<_>>(), vec![0, 0, 0]);
+
+        let accepted = || ("HTTP/1.1 202 Accepted", r#"{"uploadSessionId":"upl_1"}"#.to_string());
+        let base = mock_server(vec![accepted(), accepted(), accepted()]);
+        let result = try_sync(&db, "gfr_test", Some(&base));
+
+        assert_eq!((result.synced, result.failed, result.rate_limited), (3, 0, 0));
+        assert!(db.get_pending_uploads(MAX_ATTEMPTS).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_run_rate_limited_more_than_max_attempts_times_stays_queued() {
+        let (db, _dir) = db_with_pending_upload();
+        for _ in 0..MAX_ATTEMPTS {
+            let base = mock_server(vec![throttled()]);
+            assert_eq!(try_sync(&db, "gfr_test", Some(&base)).rate_limited, 1);
+        }
+        assert_eq!(db.get_pending_uploads(MAX_ATTEMPTS).unwrap()[0].attempts, 0);
+    }
+
+    #[test]
+    fn a_500_still_spends_an_attempt() {
+        let (db, _dir) = db_with_pending_upload();
+        let (base, _requests) = mock_ingest("HTTP/1.1 500 Internal Server Error");
+
+        let result = try_sync(&db, "gfr_test", Some(&base));
+
+        assert_eq!((result.synced, result.failed, result.rate_limited), (0, 1, 0));
+        assert_eq!(db.get_pending_uploads(MAX_ATTEMPTS).unwrap()[0].attempts, 1);
     }
 
     #[test]

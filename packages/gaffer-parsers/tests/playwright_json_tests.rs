@@ -864,3 +864,144 @@ fn test_global_error_path_is_relative_on_windows_reports() {
     assert_eq!(global_error_name(r"C:\proj\tests", r"c:\proj\global-setup.ts"), "../global-setup.ts");
     assert_eq!(global_error_name(r"C:\proj\tests", r"D:\other\global-setup.ts"), "D:/other/global-setup.ts");
 }
+
+// ============================================================================
+// GAF-952: a run stopped by maxFailures. Real Playwright 1.57.0 `--reporter=json` output with
+// `maxFailures: 1`: one test failed, two never ran, and errors[] holds only the stop notice.
+// ============================================================================
+
+const STOP_NOTICE: &str = "\u{1b}[31mTesting stopped early after 1 maximum allowed failures.\u{1b}[39m";
+
+#[test]
+fn test_max_failures_stop_notice_is_not_a_failure() {
+    let json = load_fixture("playwright-json-max-failures.json");
+    assert!(json.contains(r#""message": "\u001b[31mTesting stopped early after 1 maximum allowed failures.\u001b[39m""#));
+    let report = parse_via_registry(&json, "results.json");
+    let summary = &report["data"]["summary"];
+    assert_eq!(summary["failed"], 1);
+    assert_eq!(summary["skipped"], 2);
+    assert_eq!(summary["total"], 3);
+    let failed = failed_cases(&report);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["name"], "one fails");
+    assert!(report["data"]["metadata"].get("globalErrors").is_none());
+}
+
+fn report_with_errors(errors: serde_json::Value) -> serde_json::Value {
+    let json = serde_json::json!({
+        "config": { "rootDir": "/home/runner/work/app/app/tests", "projects": [{ "id": "", "name": "" }] },
+        "suites": [],
+        "errors": errors,
+        "stats": { "startTime": "2026-01-01T00:00:00Z", "duration": 0, "expected": 0, "unexpected": 0, "flaky": 0, "skipped": 0 }
+    });
+    parse_via_registry(&json.to_string(), "results.json")
+}
+
+#[test]
+fn test_real_global_error_is_kept_and_stop_notice_dropped() {
+    let report = report_with_errors(serde_json::json!([
+        { "message": "Error: database seed failed" },
+        { "message": STOP_NOTICE }
+    ]));
+    assert_eq!(report["data"]["summary"]["failed"], 1);
+    let failed = failed_cases(&report);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["errorMessage"], "Error: database seed failed");
+}
+
+#[test]
+fn test_global_error_message_and_stack_are_stored_without_ansi() {
+    let report = parse_via_registry(&load_fixture("playwright-json-teardown-error.json"), "results.json");
+    let teardown = failed_cases(&report).into_iter().find(|tc| tc["name"] == "teardown.spec.ts").unwrap();
+    assert_eq!(
+        teardown["errorMessage"],
+        "Error: server did not shut down\n\nFailed worker ran 1 test:\ntests/teardown.spec.ts:5:1 \u{203a} uses server"
+    );
+    assert!(!teardown["errorStack"].as_str().unwrap().contains('\u{1b}'));
+    assert!(teardown["errorStack"].as_str().unwrap().contains("Failed worker ran 1 test:\ntests/"));
+}
+
+// ============================================================================
+// GAF-996: an ESM spec that fails to import. Real Playwright 1.57.0 output: errors[] holds Node's
+// "Cannot find module ... imported from <spec>" with no location, then "Error: No tests found".
+// ============================================================================
+
+const NO_TESTS_FOUND: &str = "Error: No tests found";
+
+fn esm_load_error(kind: &str, spec: &str) -> serde_json::Value {
+    let message = format!(
+        "Error: Cannot find {kind} imported from /home/runner/work/app/app/tests/{spec}"
+    );
+    serde_json::json!({ "message": message, "stack": message })
+}
+
+#[test]
+fn test_esm_load_error_is_one_failure_named_after_its_file() {
+    let report = parse_via_registry(&load_fixture("playwright-json-esm-load-error.json"), "results.json");
+    let summary = &report["data"]["summary"];
+    assert_eq!(summary["failed"], 1);
+    assert_eq!(summary["total"], 1);
+    let failed = failed_cases(&report);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["name"], "broken.spec.mjs");
+    assert_eq!(failed[0]["filePath"], "broken.spec.mjs");
+    assert!(failed[0]["errorMessage"].as_str().unwrap().starts_with("Error: Cannot find module"));
+    assert_eq!(report["data"]["metadata"]["globalErrors"]["count"], 1);
+    assert_eq!(report["data"]["metadata"]["ok"], false);
+}
+
+#[test]
+fn test_two_broken_esm_specs_are_two_failures_named_after_their_files() {
+    let report = report_with_errors(serde_json::json!([
+        esm_load_error("module '/home/runner/work/app/app/tests/does-not-exist.mjs'", "broken.spec.mjs"),
+        esm_load_error("module '/home/runner/work/app/app/tests/does-not-exist.mjs'", "nested/other.spec.mjs"),
+        { "message": NO_TESTS_FOUND, "stack": NO_TESTS_FOUND }
+    ]));
+    assert_eq!(report["data"]["summary"]["failed"], 2);
+    let names: Vec<_> = failed_cases(&report).iter().map(|tc| tc["name"].clone()).collect();
+    assert_eq!(names, ["broken.spec.mjs", "nested/other.spec.mjs"]);
+    assert_eq!(report["data"]["metadata"]["globalErrors"]["count"], 2);
+}
+
+#[test]
+fn test_missing_package_in_esm_spec_is_named_after_its_file() {
+    let report = report_with_errors(serde_json::json!([
+        esm_load_error("package 'no-such-pkg'", "broken.spec.mjs"),
+        { "message": NO_TESTS_FOUND, "stack": NO_TESTS_FOUND }
+    ]));
+    let failed = failed_cases(&report);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["name"], "broken.spec.mjs");
+}
+
+#[test]
+fn test_no_tests_found_alone_stays_a_failure() {
+    let report = report_with_errors(serde_json::json!([{ "message": NO_TESTS_FOUND, "stack": NO_TESTS_FOUND }]));
+    assert_eq!(report["data"]["summary"]["failed"], 1);
+    let failed = failed_cases(&report);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["name"], "Global error");
+    assert_eq!(failed[0]["errorMessage"], NO_TESTS_FOUND);
+}
+
+#[test]
+fn test_no_tests_found_is_dropped_beside_another_error() {
+    let report = report_with_errors(serde_json::json!([
+        { "message": "boom", "location": { "file": "/home/runner/work/app/app/global-setup.ts", "line": 1, "column": 1 } },
+        { "message": NO_TESTS_FOUND, "stack": NO_TESTS_FOUND }
+    ]));
+    assert_eq!(report["data"]["summary"]["failed"], 1);
+    let failed = failed_cases(&report);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["name"], "../global-setup.ts");
+    assert_eq!(report["data"]["metadata"]["globalErrors"]["messages"], serde_json::json!(["boom"]));
+}
+
+#[test]
+fn test_cannot_find_module_without_imported_from_stays_global_error() {
+    let report = report_with_errors(serde_json::json!([{ "message": "Error: Cannot find module 'x'" }]));
+    let failed = failed_cases(&report);
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["name"], "Global error");
+    assert!(failed[0]["filePath"].is_null());
+}

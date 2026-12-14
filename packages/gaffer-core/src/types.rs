@@ -458,6 +458,9 @@ pub struct SyncResult {
     /// marked synced, so a later sync may send them again.
     #[serde(default)]
     pub unmarked: u32,
+    /// Runs left queued, neither synced nor failed, because the server answered 429.
+    #[serde(default)]
+    pub rate_limited: u32,
     /// Runs the server accepted and named a report for, so their labels can be fetched.
     #[serde(skip)]
     pub reports: Vec<SyncedReport>,

@@ -2,8 +2,8 @@
 //!
 //! A test is flaky when the same code gave different results: a pass and a fail, or
 //! failures with different error patterns, on one commit with a clean working tree.
-//! Runs with uncommitted changes (or no commit) never count, because the code differed
-//! between them: an agent breaking, fixing and re-breaking a test is not flakiness.
+//! Runs with uncommitted changes, an unknown tree state (`dirty` NULL) or no commit never
+//! count, because the code may have differed between them: an agent breaking, fixing and re-breaking a test is not flakiness.
 
 use std::collections::{HashMap, HashSet};
 
