@@ -606,6 +606,30 @@ pub fn print_no_results(exit_code: i32, sync_result: Option<&SyncResult>) {
     }
 }
 
+/// In place of the report when plain `cargo test` ran and gaffer read no tests: libtest writes
+/// no report file, so this names the runner that does (GAF-929).
+pub fn print_cargo_test_no_results(exit_code: i32, nextest_profile: bool, sync_result: Option<&SyncResult>) {
+    let [first, second] = cargo_test_no_results_lines(exit_code, nextest_profile);
+    let first = if exit_code == 0 { first.yellow() } else { first.red() };
+    eprintln!("\n{first}\n{second}");
+    if let Some(sync) = sync_result {
+        print_sync(sync);
+    }
+}
+
+fn cargo_test_no_results_lines(exit_code: i32, nextest_profile: bool) -> [String; 2] {
+    let how = if nextest_profile {
+        "Run your tests with cargo-nextest to get results: cargo nextest run --profile ci"
+    } else {
+        "Run your tests with cargo-nextest and a JUnit profile to get results: \
+         cargo nextest run --profile ci (`gaffer init` shows the setup)"
+    };
+    [
+        format!("gaffer  cargo test writes no report file, so gaffer read no test results (the command exited with code {exit_code})."),
+        format!("        {how}"),
+    ]
+}
+
 /// Print the full enriched report.
 #[allow(clippy::too_many_arguments)]
 pub fn print_report(report: &RunReport, exit_code: i32, failures: &[&TestEvent], context_files: &[PathBuf], coverage: Option<&CoverageSummary>, sync_result: Option<&SyncResult>, comparison: Option<&ComparisonResult>, classification: &ClassificationResult) {
@@ -712,6 +736,28 @@ mod tests {
                 "   b.ts > timeout: switched between pass and fail 2 times in 10 runs",
             ]
         );
+    }
+
+    #[test]
+    fn cargo_test_lines_name_the_exit_code_and_nextest() {
+        for code in [0, 101] {
+            let lines = cargo_test_no_results_lines(code, false);
+            assert_eq!(
+                lines[0],
+                format!("gaffer  cargo test writes no report file, so gaffer read no test results (the command exited with code {code}).")
+            );
+            assert_eq!(
+                lines[1],
+                "        Run your tests with cargo-nextest and a JUnit profile to get results: cargo nextest run --profile ci (`gaffer init` shows the setup)"
+            );
+            assert!(lines.iter().all(|l| !l.contains("0 passed") && !l.contains("no data (run had no tests)")));
+        }
+    }
+
+    #[test]
+    fn cargo_test_lines_drop_the_profile_hint_when_nextest_has_one() {
+        let lines = cargo_test_no_results_lines(101, true);
+        assert_eq!(lines[1], "        Run your tests with cargo-nextest to get results: cargo nextest run --profile ci");
     }
 
     #[test]

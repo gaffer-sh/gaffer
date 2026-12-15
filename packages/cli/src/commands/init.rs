@@ -483,21 +483,8 @@ fn find_gaffer_step(dir: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The git toplevel holding `project_root`, else `project_root` itself.
-fn repo_root(project_root: &Path) -> PathBuf {
-    std::process::Command::new("git")
-        .arg("-C")
-        .arg(project_root)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
-        .unwrap_or_else(|| project_root.to_path_buf())
-}
-
 fn workflow_step(project_root: &Path, frameworks: &[Framework]) -> Result<()> {
-    let root = repo_root(project_root);
+    let root = crate::git::repo_root(project_root);
     let subdir = std::fs::canonicalize(project_root)
         .ok()
         .and_then(|p| Some(p.strip_prefix(std::fs::canonicalize(&root).ok()?).ok()?.to_path_buf()))

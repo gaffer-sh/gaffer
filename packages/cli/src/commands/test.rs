@@ -12,6 +12,7 @@ use gaffer_core::GafferCore;
 
 use crate::config::Config;
 use crate::discovery;
+use crate::framework;
 use crate::git;
 use crate::output::{json, summary};
 use crate::{FailOn, OutputFormat};
@@ -306,6 +307,10 @@ pub fn run(config: &Config, command: &[String], explicit_reports: &[String], for
     debug_timing!("[gaffer] Total post-test: {:.1}ms", post_test_start.elapsed().as_secs_f64() * 1000.0);
 
     match format {
+        OutputFormat::Human if report.summary.total == 0 && framework::is_cargo_test(command) => {
+            let nextest_profile = framework::CiContext::detect(&config.project_root, &git::repo_root(&config.project_root)).nextest_junit;
+            summary::print_cargo_test_no_results(exit_code, nextest_profile, sync_result.as_ref());
+        }
         OutputFormat::Human if exit_code != 0 && report.summary.total == 0 => {
             summary::print_no_results(exit_code, sync_result.as_ref());
         }

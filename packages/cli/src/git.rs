@@ -1,6 +1,6 @@
 //! Git metadata detection — branch name and commit SHA.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gaffer_core::types::CiContext;
@@ -113,6 +113,19 @@ pub fn read_commit_metadata(sha: &str, dir: &Path) -> Option<CommitMetadata> {
         return None;
     }
     CommitMetadata::from_git_log(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The git toplevel holding `project_root`, else `project_root` itself.
+pub fn repo_root(project_root: &Path) -> PathBuf {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(project_root)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .unwrap_or_else(|| project_root.to_path_buf())
 }
 
 /// Detect the CI provider from environment variables.

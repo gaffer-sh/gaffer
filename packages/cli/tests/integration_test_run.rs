@@ -157,6 +157,11 @@ fn discovered_report_that_fails_to_parse_is_named_after_the_summary() {
 
 /// Run `gaffer test -- sh -c <script>` with human output in a fresh project dir; returns stderr.
 fn run_human(script: &str) -> String {
+    run_human_cmd(&["sh", "-c", script])
+}
+
+/// Run `gaffer test -- <argv>` with human output in a fresh project dir; returns stderr.
+fn run_human_cmd(argv: &[&str]) -> String {
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::create_dir(dir.path().join(".git")).unwrap();
 
@@ -170,7 +175,8 @@ fn run_human(script: &str) -> String {
         .env("NO_COLOR", "1")
         .args(["test", "--data-dir"])
         .arg(dir.path())
-        .args(["--", "sh", "-c", script])
+        .arg("--")
+        .args(argv)
         .output()
         .expect("failed to spawn gaffer");
     String::from_utf8_lossy(&output.stderr).into_owned()
@@ -193,6 +199,23 @@ fn a_failed_command_with_an_empty_report_says_so_instead_of_a_score() {
     assert!(stderr.contains("exited with code 1 and gaffer read no test results"), "stderr: {stderr}");
     assert!(!stderr.contains("0 passed"), "stderr: {stderr}");
     assert!(!stderr.contains("Health:"), "stderr: {stderr}");
+}
+
+/// GAF-929: plain `cargo test` writes no report, so gaffer says so and names nextest, at any exit code.
+#[cfg(unix)]
+#[test]
+fn a_cargo_test_run_with_no_report_points_to_nextest() {
+    for code in [0, 101] {
+        let bin = tempfile::TempDir::new().unwrap();
+        let cargo = bin.path().join("cargo");
+        std::fs::write(&cargo, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+        std::fs::set_permissions(&cargo, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let stderr = run_human_cmd(&[cargo.to_str().unwrap(), "test"]);
+        assert!(stderr.contains(&format!("cargo test writes no report file, so gaffer read no test results (the command exited with code {code}).")), "stderr: {stderr}");
+        assert!(stderr.contains("cargo nextest run --profile ci"), "stderr: {stderr}");
+        assert!(!stderr.contains("0 passed"), "stderr: {stderr}");
+        assert!(!stderr.contains("Health:"), "stderr: {stderr}");
+    }
 }
 
 /// GAF-727: a runner that exits non-zero with an all-pass report is not read as healthy.

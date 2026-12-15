@@ -568,18 +568,38 @@ fn dotnet_instructions() -> String {
     )
 }
 
+/// True when `argv` runs cargo's built-in test runner (`cargo test`, `cargo +nightly test`,
+/// `/usr/bin/cargo --locked test`), which writes no report file gaffer can read (GAF-929).
+pub fn is_cargo_test(argv: &[String]) -> bool {
+    let Some((program, rest)) = argv.split_first() else { return false };
+    if Path::new(program).file_stem().is_none_or(|s| s != "cargo") {
+        return false;
+    }
+    let mut args = rest.iter().skip_while(|a| a.starts_with('+'));
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--color" | "--config" | "-Z" | "-C" => {
+                args.next();
+            }
+            a if a.starts_with('-') => {}
+            a => return a == "test" || a == "t",
+        }
+    }
+    false
+}
+
 fn cargo_test_instructions() -> String {
     format!(
-        "Cargo test — use cargo2junit or nextest for structured output:\n\n\
-         Option 1 — JUnit via cargo2junit:\n\
-         {sp}1. Install: cargo install cargo2junit\n\
-         {sp}2. Run: cargo test -- -Z unstable-options --format json | cargo2junit > {path}\n\n\
-         Option 2 — nextest (built-in JUnit):\n\
+        "Cargo test — use nextest or cargo2junit for structured output:\n\n\
+         Option 1 — nextest (built-in JUnit):\n\
          {sp}1. Install: cargo install cargo-nextest\n\
          {sp}2. Run: cargo nextest run --profile ci\n\
          {sp}   (configure JUnit output in .config/nextest.toml)\n\n\
+         Option 2 — JUnit via cargo2junit (needs a nightly toolchain):\n\
+         {sp}1. Install: cargo install cargo2junit\n\
+         {sp}2. Run: cargo test -- -Z unstable-options --format json | cargo2junit > {path}\n\n\
          Or wrap with gaffer:\n\
-         {sp}gaffer test -- cargo test\n",
+         {sp}gaffer test -- cargo nextest run --profile ci\n",
         path = GAFFER_JUNIT_PATH,
         sp = "   ",
     )
@@ -624,6 +644,17 @@ mod tests {
 
     fn temp_dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn is_cargo_test_matches_only_cargos_built_in_runner() {
+        let argv = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        for yes in ["cargo test", "cargo +nightly test", "/path/to/cargo test -p x", "cargo --locked --color always test", "cargo t"] {
+            assert!(is_cargo_test(&argv(yes)), "{yes}");
+        }
+        for no in ["cargo nextest run", "cargo llvm-cov nextest", "cargo build", "pnpm test", "cargo", ""] {
+            assert!(!is_cargo_test(&argv(no)), "{no}");
+        }
     }
 
     #[test]
