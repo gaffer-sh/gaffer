@@ -940,7 +940,7 @@ mod tests {
         assert!(!json.contains("\"ciProvider\""));
         assert!(!json.contains("\"coverage\""));
         // An unknown CI field is left out, never sent as null: the ingest API rejects null.
-        for key in ["prNumber", "ciRunId", "ciRunAttempt", "shard", "null"] {
+        for key in ["prNumber", "ciRunId", "ciRunAttempt", "ciJobKey", "shard", "null"] {
             assert!(!json.contains(key), "{key} in {json}");
         }
     }
@@ -954,6 +954,7 @@ mod tests {
             pr_number: Some(42),
             ci_run_id: Some("9001".to_string()),
             ci_run_attempt: Some(2),
+            ci_job_key: Some("job-7".to_string()),
             shard: Some("2/4".to_string()),
         };
 
@@ -963,6 +964,7 @@ mod tests {
         assert_eq!(json["prNumber"], 42);
         assert_eq!(json["ciRunId"], "9001");
         assert_eq!(json["ciRunAttempt"], 2);
+        assert_eq!(json["ciJobKey"], "job-7");
         assert_eq!(json["shard"], "2/4");
     }
 

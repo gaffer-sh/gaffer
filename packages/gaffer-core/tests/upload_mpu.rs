@@ -32,6 +32,7 @@ fn cfg(api_url: &str) -> UploadConfig {
             pr_number: Some(42),
             ci_run_id: Some("9001".into()),
             ci_run_attempt: Some(2),
+            ci_job_key: Some("job-7".into()),
             shard: Some("2/4".into()),
         },
         timeout_secs: 30,
@@ -97,6 +98,7 @@ async fn small_file_routes_to_single_post() {
         .and(form_field("prNumber", "42"))
         .and(form_field("ciRunId", "9001"))
         .and(form_field("ciRunAttempt", "2"))
+        .and(form_field("ciJobKey", "job-7"))
         .and(form_field("shard", "2/4"))
         .and(form_field("ciProvider", "github-actions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(upload_response_body("upl_small")))
@@ -136,6 +138,7 @@ async fn mpu_happy_path_with_three_parts() {
             "prNumber": 42,
             "ciRunId": "9001",
             "ciRunAttempt": 2,
+            "ciJobKey": "job-7",
             "shard": "2/4",
             "ciProvider": "github-actions",
         })))

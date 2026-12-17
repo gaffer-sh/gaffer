@@ -809,7 +809,7 @@ mod tests {
         let core = GafferCore::new(GafferConfig { token: Some("gfr_test".to_string()), api_url: None, project_root }).unwrap();
         let run_id = core.start_run(default_metadata()).unwrap();
         let summary = RunSummary { total: 0, passed: 0, failed: 0, skipped: 0, duration: 0.0 };
-        let ci = CiContext { pr_number: Some(7), ci_run_id: Some("123".to_string()), ci_run_attempt: None, shard: Some("1/2".to_string()) };
+        let ci = CiContext { pr_number: Some(7), ci_run_id: Some("123".to_string()), ci_run_attempt: None, ci_job_key: None, shard: Some("1/2".to_string()) };
         core.end_run_with_ci(&run_id, &summary, ci).unwrap();
         drop(core);
 

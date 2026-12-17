@@ -228,6 +228,8 @@ fn ci_context_from(
         pr_number,
         ci_run_id: run_id.and_then(|id| bounded(id, 128)),
         ci_run_attempt: attempt.and_then(|a| positive_i32(&a)),
+        // Set by the Gaffer log action, so only read inside CI.
+        ci_job_key: ci_provider.and_then(|_| env("GAFFER_CI_JOB_KEY")).and_then(|key| bounded(key, 128)),
         shard,
     }
 }
@@ -318,6 +320,7 @@ mod tests {
                 // pull_request_target: the ref is the base branch, the payload wins.
                 ("GITHUB_REF", "refs/heads/main"),
                 ("GAFFER_SHARD", "2/4"),
+                ("GAFFER_CI_JOB_KEY", "job-7"),
             ],
         );
         assert_eq!(
@@ -326,9 +329,16 @@ mod tests {
                 pr_number: Some(42),
                 ci_run_id: Some("9001".into()),
                 ci_run_attempt: Some(2),
+                ci_job_key: Some("job-7".into()),
                 shard: Some("2/4".into()),
             }
         );
+    }
+
+    #[test]
+    fn ci_job_key_is_left_out_when_unset_or_empty() {
+        assert_eq!(ci(Some("github-actions"), &[("GITHUB_RUN_ID", "9001")]).ci_job_key, None);
+        assert_eq!(ci(Some("github-actions"), &[("GAFFER_CI_JOB_KEY", "")]).ci_job_key, None);
     }
 
     #[test]

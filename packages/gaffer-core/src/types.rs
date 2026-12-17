@@ -27,7 +27,7 @@ pub struct RunMetadata {
     pub dirty: Option<bool>,
 }
 
-/// The pull request, CI run, attempt and shard an upload came from. The ingest API
+/// The pull request, CI run, attempt, job and shard an upload came from. The ingest API
 /// rejects `null` and out-of-range values, so an unknown or invalid field stays `None`
 /// and is left out of the payload.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -39,6 +39,9 @@ pub struct CiContext {
     pub ci_run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ci_run_attempt: Option<i32>,
+    /// The CI job's key, `GAFFER_CI_JOB_KEY`, which the log action exports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci_job_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shard: Option<String>,
 }
