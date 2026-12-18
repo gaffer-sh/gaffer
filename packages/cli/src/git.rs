@@ -18,13 +18,22 @@ fn branch_from(env: impl Fn(&str) -> Option<String>) -> Option<String> {
             return Some(ref_name);
         }
     }
+    // A tag push: GITHUB_REF_NAME is the tag and the checkout is detached, so there is no branch.
+    if env("GITHUB_REF_TYPE").as_deref() == Some("tag") {
+        return None;
+    }
     if let Some(ref_name) = env("GITHUB_REF_NAME") {
         if !ref_name.is_empty() {
             return Some(ref_name);
         }
     }
 
-    // GitLab CI
+    // GitLab CI: merge request pipelines leave CI_COMMIT_BRANCH unset and check out a detached HEAD.
+    if let Some(branch) = env("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME") {
+        if !branch.is_empty() {
+            return Some(branch);
+        }
+    }
     if let Some(branch) = env("CI_COMMIT_BRANCH") {
         if !branch.is_empty() {
             return Some(branch);
@@ -554,6 +563,40 @@ mod tests {
         assert_eq!((commit.as_deref(), branch.as_deref()), (Some("abc123"), Some("feature/x")));
         let (commit, branch) = upload_ref(Some("github-actions"), None, Some("release"), &vars);
         assert_eq!((commit.as_deref(), branch.as_deref()), (Some(HEAD_SHA), Some("release")));
+    }
+
+    fn branch(vars: &[(&str, &str)]) -> Option<String> {
+        let vars: std::collections::HashMap<String, String> =
+            vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        branch_from(|name| vars.get(name).cloned())
+    }
+
+    #[test]
+    fn gitlab_merge_request_pipeline_records_the_source_branch() {
+        assert_eq!(branch(&[("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "feature/x")]).as_deref(), Some("feature/x"));
+        let both = [("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME", "feature/x"), ("CI_COMMIT_BRANCH", "main")];
+        assert_eq!(branch(&both).as_deref(), Some("feature/x"));
+        assert_eq!(branch(&[("CI_COMMIT_BRANCH", "main")]).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn github_tag_push_records_no_branch() {
+        assert_eq!(branch(&[("GITHUB_REF_NAME", "v1.2.3"), ("GITHUB_REF_TYPE", "tag")]), None);
+        assert_eq!(branch(&[("GITHUB_REF_NAME", "main"), ("GITHUB_REF_TYPE", "branch")]).as_deref(), Some("main"));
+        assert_eq!(branch(&[("GITHUB_REF_NAME", "main")]).as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn upload_on_a_tag_push_sends_the_commit_and_no_branch() {
+        let vars = [
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_SHA", MERGE_SHA),
+            ("GITHUB_HEAD_REF", ""),
+            ("GITHUB_REF_NAME", "v1.2.3"),
+            ("GITHUB_REF_TYPE", "tag"),
+        ];
+        assert_eq!(upload_ref(Some("github-actions"), None, None, &vars), (Some(MERGE_SHA.into()), None));
+        assert_eq!(upload_ref(Some("github-actions"), None, Some("release"), &vars).1.as_deref(), Some("release"));
     }
 
     #[test]

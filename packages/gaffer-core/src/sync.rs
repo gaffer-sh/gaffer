@@ -454,17 +454,44 @@ pub fn try_sync(db: &Database, token: &str, api_url: Option<&str>) -> SyncResult
     result
 }
 
+/// Read one whole request, head and `Content-Length` body. Closing a socket with
+/// bytes unread sends a reset, and macOS then fails the client's next socket
+/// option call (ureq sets a timeout before every read and write) with EINVAL (GAF-1034).
+#[cfg(test)]
+fn read_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    let mut request = Vec::new();
+    let mut buf = [0u8; 16384];
+    loop {
+        if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+            let body_len: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            if request.len() >= end + 4 + body_len {
+                break;
+            }
+        }
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => request.extend_from_slice(&buf[..n]),
+        }
+    }
+    String::from_utf8_lossy(&request).into_owned()
+}
+
 /// Serve `responses` in order, one per connection: `(status line, JSON body)`.
 #[cfg(test)]
 pub(crate) fn mock_server(responses: Vec<(&'static str, String)>) -> String {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for (status_line, body) in responses {
             let Ok((mut stream, _)) = listener.accept() else { return };
-            let mut buf = vec![0u8; 16384];
-            let _ = stream.read(&mut buf);
+            read_request(&mut stream);
             let response = format!(
                 "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -503,17 +530,15 @@ mod tests {
         (db, dir)
     }
 
-    /// Serve one request with `status_line`, handing the raw request head back.
+    /// Serve one request with `status_line`, handing the raw request back.
     fn mock_ingest(status_line: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = vec![0u8; 16384];
-            let n = stream.read(&mut buf).unwrap();
-            tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).unwrap();
+            tx.send(read_request(&mut stream)).unwrap();
             let body = r#"{"uploadSessionId":"upl_1"}"#;
             let response = format!(
                 "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
