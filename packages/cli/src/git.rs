@@ -8,20 +8,24 @@ use gaffer_core::upload::CommitMetadata;
 
 /// Detect the current git branch. CI env vars take priority.
 pub fn detect_branch() -> Option<String> {
+    branch_from(|name| std::env::var(name).ok())
+}
+
+fn branch_from(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     // GitHub Actions
-    if let Ok(ref_name) = std::env::var("GITHUB_HEAD_REF") {
+    if let Some(ref_name) = env("GITHUB_HEAD_REF") {
         if !ref_name.is_empty() {
             return Some(ref_name);
         }
     }
-    if let Ok(ref_name) = std::env::var("GITHUB_REF_NAME") {
+    if let Some(ref_name) = env("GITHUB_REF_NAME") {
         if !ref_name.is_empty() {
             return Some(ref_name);
         }
     }
 
     // GitLab CI
-    if let Ok(branch) = std::env::var("CI_COMMIT_BRANCH") {
+    if let Some(branch) = env("CI_COMMIT_BRANCH") {
         if !branch.is_empty() {
             return Some(branch);
         }
@@ -48,13 +52,17 @@ pub fn detect_branch() -> Option<String> {
 
 /// Detect the current git commit SHA. CI env vars take priority.
 pub fn detect_commit() -> Option<String> {
-    if let Ok(sha) = std::env::var("GITHUB_SHA") {
+    commit_from(|name| std::env::var(name).ok())
+}
+
+fn commit_from(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(sha) = env("GITHUB_SHA") {
         if !sha.is_empty() {
             return Some(sha);
         }
     }
 
-    if let Ok(sha) = std::env::var("CI_COMMIT_SHA") {
+    if let Some(sha) = env("CI_COMMIT_SHA") {
         if !sha.is_empty() {
             return Some(sha);
         }
@@ -186,17 +194,66 @@ fn github_pr_number(event_path: Option<String>, git_ref: Option<String>) -> Opti
         .or_else(|| git_ref?.strip_prefix("refs/pull/")?.strip_suffix("/merge").and_then(positive_i32))
 }
 
-fn github_event_pr_number(event_path: &str) -> Option<i32> {
+/// GitHub events whose `GITHUB_SHA` is the code under test; on others it is the default branch's head.
+const GITHUB_EVENTS_ON_CHECKED_OUT_CODE: [&str; 6] =
+    ["push", "pull_request", "pull_request_target", "merge_group", "schedule", "workflow_dispatch"];
+
+/// Commit and branch for `gaffer upload`. Each flag wins on its own; in CI a missing one
+/// is detected, and outside CI, or on a GitHub event not about the checked-out code, only
+/// the flags are sent. On a GitHub pull request run the commit is the PR's head, where
+/// GitHub posts statuses: `GITHUB_SHA` is the merge commit. A detected branch the ingest
+/// API would reject for length is dropped.
+pub fn upload_commit_and_branch(
+    ci_provider: Option<&str>,
+    commit: Option<String>,
+    branch: Option<String>,
+) -> (Option<String>, Option<String>) {
+    upload_commit_and_branch_from(ci_provider, commit, branch, |name| std::env::var(name).ok())
+}
+
+fn upload_commit_and_branch_from(
+    ci_provider: Option<&str>,
+    commit: Option<String>,
+    branch: Option<String>,
+    env: impl Fn(&str) -> Option<String>,
+) -> (Option<String>, Option<String>) {
+    let github_event_untested = ci_provider == Some("github-actions")
+        && !env("GITHUB_EVENT_NAME").is_some_and(|name| GITHUB_EVENTS_ON_CHECKED_OUT_CODE.contains(&name.as_str()));
+    if ci_provider.is_none() || github_event_untested {
+        return (commit, branch);
+    }
+    let commit = commit
+        .or_else(|| {
+            let path = env("GITHUB_EVENT_PATH").filter(|_| ci_provider == Some("github-actions"))?;
+            github_event_pull_request(&path)?.head?.sha.filter(|sha| !sha.is_empty() && sha.chars().all(|c| c.is_ascii_hexdigit()))
+        })
+        .or_else(|| commit_from(&env));
+    (commit, branch.or_else(|| branch_from(&env).and_then(|b| bounded(b, 256))))
+}
+
+#[derive(serde::Deserialize)]
+struct GithubPullRequest {
+    number: i64,
+    head: Option<GithubPullRequestHead>,
+}
+
+#[derive(serde::Deserialize)]
+struct GithubPullRequestHead {
+    sha: Option<String>,
+}
+
+/// `pull_request` from the GitHub Actions event payload; None on other events or an unreadable payload.
+fn github_event_pull_request(event_path: &str) -> Option<GithubPullRequest> {
     #[derive(serde::Deserialize)]
     struct Event {
-        pull_request: Option<PullRequest>,
-    }
-    #[derive(serde::Deserialize)]
-    struct PullRequest {
-        number: i64,
+        pull_request: Option<GithubPullRequest>,
     }
     let event: Event = serde_json::from_str(&std::fs::read_to_string(event_path).ok()?).ok()?;
-    i32::try_from(event.pull_request?.number).ok().filter(|n| *n >= 1)
+    event.pull_request
+}
+
+fn github_event_pr_number(event_path: &str) -> Option<i32> {
+    i32::try_from(github_event_pull_request(event_path)?.number).ok().filter(|n| *n >= 1)
 }
 
 fn ci_context_from(
@@ -412,6 +469,119 @@ mod tests {
         assert_eq!(ci(Some("buildkite"), &vars), CiContext::default());
         let flagged = ci_context_from(None, Some("1/3".into()), |_| Some("2/3".into()));
         assert_eq!(flagged, CiContext { shard: Some("1/3".into()), ..CiContext::default() });
+    }
+
+    const MERGE_SHA: &str = "1111111111111111111111111111111111111111";
+    const HEAD_SHA: &str = "2222222222222222222222222222222222222222";
+
+    fn upload_ref(
+        provider: Option<&str>,
+        commit: Option<&str>,
+        branch: Option<&str>,
+        vars: &[(&str, &str)],
+    ) -> (Option<String>, Option<String>) {
+        let vars: std::collections::HashMap<String, String> =
+            vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        upload_commit_and_branch_from(provider, commit.map(Into::into), branch.map(Into::into), |name| {
+            vars.get(name).cloned()
+        })
+    }
+
+    #[test]
+    fn upload_on_a_pull_request_sends_the_head_commit_and_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = event_file(dir.path(), &format!(r#"{{"pull_request":{{"number":7,"head":{{"sha":"{HEAD_SHA}"}}}}}}"#));
+        let vars = [
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_EVENT_PATH", event.as_str()),
+            ("GITHUB_SHA", MERGE_SHA),
+            ("GITHUB_HEAD_REF", "feature/x"),
+            ("GITHUB_REF_NAME", "7/merge"),
+        ];
+        let (commit, branch) = upload_ref(Some("github-actions"), None, None, &vars);
+        assert_eq!(commit.as_deref(), Some(HEAD_SHA));
+        assert_eq!(branch.as_deref(), Some("feature/x"));
+    }
+
+    #[test]
+    fn upload_on_a_push_sends_the_pushed_commit_and_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = event_file(dir.path(), r#"{"ref":"refs/heads/main"}"#);
+        let vars = [
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_EVENT_PATH", event.as_str()),
+            ("GITHUB_SHA", MERGE_SHA),
+            ("GITHUB_REF_NAME", "main"),
+        ];
+        let (commit, branch) = upload_ref(Some("github-actions"), None, None, &vars);
+        assert_eq!(commit.as_deref(), Some(MERGE_SHA));
+        assert_eq!(branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn upload_on_an_event_not_about_the_checked_out_code_sends_only_the_flags() {
+        let on_main = [("GITHUB_SHA", MERGE_SHA), ("GITHUB_REF_NAME", "main")];
+        let workflow_run = [on_main[0], on_main[1], ("GITHUB_EVENT_NAME", "workflow_run")];
+        assert_eq!(upload_ref(Some("github-actions"), None, None, &workflow_run), (None, None));
+        assert_eq!(
+            upload_ref(Some("github-actions"), Some("abc"), Some("feat"), &workflow_run),
+            (Some("abc".into()), Some("feat".into()))
+        );
+        assert_eq!(upload_ref(Some("github-actions"), None, None, &on_main), (None, None));
+        let empty = [on_main[0], on_main[1], ("GITHUB_EVENT_NAME", "")];
+        assert_eq!(upload_ref(Some("github-actions"), None, None, &empty), (None, None));
+    }
+
+    #[test]
+    fn upload_drops_an_over_long_detected_branch_but_keeps_a_flag() {
+        let long = "b".repeat(257);
+        let vars = [("GITHUB_EVENT_NAME", "push"), ("GITHUB_SHA", MERGE_SHA), ("GITHUB_REF_NAME", long.as_str())];
+        assert_eq!(upload_ref(Some("github-actions"), None, None, &vars), (Some(MERGE_SHA.into()), None));
+        assert_eq!(upload_ref(Some("github-actions"), None, Some(&long), &vars).1, Some(long.clone()));
+    }
+
+    #[test]
+    fn upload_flags_win_over_detection_each_on_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let event = event_file(dir.path(), &format!(r#"{{"pull_request":{{"number":7,"head":{{"sha":"{HEAD_SHA}"}}}}}}"#));
+        let vars = [
+            ("GITHUB_EVENT_NAME", "pull_request"),
+            ("GITHUB_EVENT_PATH", event.as_str()),
+            ("GITHUB_SHA", MERGE_SHA),
+            ("GITHUB_HEAD_REF", "feature/x"),
+        ];
+        let (commit, branch) = upload_ref(Some("github-actions"), Some("abc123"), None, &vars);
+        assert_eq!((commit.as_deref(), branch.as_deref()), (Some("abc123"), Some("feature/x")));
+        let (commit, branch) = upload_ref(Some("github-actions"), None, Some("release"), &vars);
+        assert_eq!((commit.as_deref(), branch.as_deref()), (Some(HEAD_SHA), Some("release")));
+    }
+
+    #[test]
+    fn upload_outside_ci_sends_only_the_flags() {
+        let vars = [("GITHUB_SHA", MERGE_SHA), ("GITHUB_REF_NAME", "main")];
+        assert_eq!(upload_ref(None, None, None, &vars), (None, None));
+        assert_eq!(upload_ref(None, Some("abc"), None, &vars), (Some("abc".into()), None));
+    }
+
+    #[test]
+    fn upload_falls_back_to_github_sha_when_the_payload_has_no_usable_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let malformed = event_file(dir.path(), "not json");
+        let not_hex = dir.path().join("not-hex.json");
+        std::fs::write(&not_hex, r#"{"pull_request":{"number":7,"head":{"sha":"--output=x"}}}"#).unwrap();
+        let no_head = dir.path().join("no-head.json");
+        std::fs::write(&no_head, r#"{"pull_request":{"number":7}}"#).unwrap();
+        for path in [malformed.as_str(), "/no/such/event.json", &not_hex.to_string_lossy(), &no_head.to_string_lossy()] {
+            let vars = [
+                ("GITHUB_EVENT_NAME", "pull_request"),
+                ("GITHUB_EVENT_PATH", path),
+                ("GITHUB_SHA", MERGE_SHA),
+                ("GITHUB_HEAD_REF", "feature/x"),
+            ];
+            let (commit, branch) = upload_ref(Some("github-actions"), None, None, &vars);
+            assert_eq!(commit.as_deref(), Some(MERGE_SHA), "{path}");
+            assert_eq!(branch.as_deref(), Some("feature/x"), "{path}");
+        }
     }
 
     #[test]

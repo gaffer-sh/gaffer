@@ -48,18 +48,18 @@ pub fn run(args: UploadArgs) -> i32 {
         }
     };
 
-    let commit_metadata = args
-        .commit_sha
+    let ci_provider = git::detect_ci_provider();
+    let (commit_sha, branch) = git::upload_commit_and_branch(ci_provider.as_deref(), args.commit_sha, args.branch);
+    let commit_metadata = commit_sha
         .as_deref()
         .and_then(|sha| git::read_commit_metadata(sha, Path::new(".")));
 
-    let ci_provider = git::detect_ci_provider();
     let config = UploadConfig {
         token,
         api_url,
-        commit_sha: args.commit_sha,
+        commit_sha,
         commit_metadata,
-        branch: args.branch,
+        branch,
         test_framework: args.test_framework,
         test_suite: args.test_suite,
         ci_provider: ci_provider.clone(),

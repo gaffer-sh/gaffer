@@ -187,11 +187,12 @@ enum Commands {
         #[arg(long)]
         api_url: Option<String>,
 
-        /// Git commit SHA recorded as a tag on the upload session.
+        /// Git commit SHA recorded as a tag on the upload session. In CI, defaults to the
+        /// detected commit (on a GitHub pull request, its head commit).
         #[arg(long)]
         commit_sha: Option<String>,
 
-        /// Git branch recorded as a tag on the upload session.
+        /// Git branch recorded as a tag on the upload session. In CI, defaults to the detected branch.
         #[arg(long)]
         branch: Option<String>,
 
