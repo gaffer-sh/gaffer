@@ -19,6 +19,15 @@
 //!     a package-name → directory index. If `foo` is found, edge to its
 //!     `__init__.py`. Multiple matches → closest to project root wins
 //!     (depth-first preference).
+//!   - `from X import a, b` also emits `X.a` and `X.b`, so a name that is a
+//!     submodule (`from shop import pricing`) edges to `shop/pricing.py`; a
+//!     name that is not falls back to `X` itself (its `__init__.py`).
+//!   - An absolute import also edges to the `__init__.py` of every package
+//!     above the module (`import a.b.c` → `a/__init__.py`, `a/b/__init__.py`);
+//!     a relative import does too, for the packages from its base down to the module.
+//!   - Every test file depends on each `conftest.py` in its own folder and the
+//!     folders above it, up to the project root, since pytest loads them
+//!     implicitly and their fixtures reach the test without an import.
 //!
 //! Tests are a separate concern: pytest convention is `test_*.py` (already
 //! covered by `TEST_PREFIXES`) plus `*_test.py` (added to `TEST_SUFFIXES`
@@ -41,6 +50,8 @@ use super::ImportExtractor;
 ///   "rel:1:foo.bar"    (..foo.bar — parent package)
 const ABS_PREFIX: &str = "abs:";
 const REL_PREFIX: &str = "rel:";
+/// Emitted once per file; resolves to the `conftest.py` files above a test file.
+const CONFTEST_SPEC: &str = "conftest";
 
 pub struct PythonExtractor {
     /// Lazy package index: dotted package name → its `__init__.py` path or
@@ -76,15 +87,15 @@ fn import_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         // Two shapes:
-        //   from <dots><module> import ...
+        //   from <dots><module> import <names>   (names may be parenthesized)
         //   import <module>[, <module>...]
         Regex::new(
             r"(?xm)
             ^[\ \t]*
             (?:
-              from \s+ (\.+) ([\w.]*) \s+ import
+              from \s+ (\.+) ([\w.]*) \s+ import \s* ( \( [^)]* \) | [^\n]* )
             |
-              from \s+ ([\w.]+) \s+ import
+              from \s+ ([\w.]+) \s+ import \s* ( \( [^)]* \) | [^\n]* )
             |
               import \s+ ([\w.]+)
             )
@@ -104,23 +115,38 @@ impl ImportExtractor for PythonExtractor {
         let mut specs = Vec::new();
 
         for caps in import_regex().captures_iter(&cleaned) {
-            // Group 1 = dots, Group 2 = optional name (relative)
-            // Group 3 = absolute `from X import ...`
-            // Group 4 = absolute `import X`
+            // Group 1 = dots, Group 2 = optional name, Group 3 = names (relative)
+            // Group 4 = absolute `from X import ...`, Group 5 = its names
+            // Group 6 = absolute `import X`
             if let Some(dots) = caps.get(1) {
                 let levels = dots.as_str().len().saturating_sub(1); // 1 dot = current pkg = 0 levels up
                 let name = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-                specs.push(format!("{}{}:{}", REL_PREFIX, levels, name));
-            } else if let Some(m) = caps.get(3) {
-                specs.push(format!("{}{}", ABS_PREFIX, m.as_str()));
+                let prefix = format!("{}{}:", REL_PREFIX, levels);
+                push_from_import(&mut specs, &prefix, name, caps.get(3).map_or("", |m| m.as_str()));
             } else if let Some(m) = caps.get(4) {
+                push_from_import(&mut specs, ABS_PREFIX, m.as_str(), caps.get(5).map_or("", |m| m.as_str()));
+            } else if let Some(m) = caps.get(6) {
                 // `import a, b, c` — captures only the first; multi-import on
                 // one line is uncommon enough to skip in v0.1.
                 specs.push(format!("{}{}", ABS_PREFIX, m.as_str()));
             }
         }
 
+        specs.push(CONFTEST_SPEC.to_string());
         specs
+    }
+
+    fn resolve_many(&self, specifier: &str, importing_file: &Path, project_root: &Path) -> Vec<PathBuf> {
+        if specifier == CONFTEST_SPEC {
+            return conftests_above(importing_file, project_root);
+        }
+        let mut found: Vec<PathBuf> = self.resolve(specifier, importing_file, project_root).into_iter().collect();
+        if let Some(name) = specifier.strip_prefix(ABS_PREFIX) {
+            found.extend(enclosing_inits(name, &self.ensure_index(project_root), project_root));
+        } else if let Some(rest) = specifier.strip_prefix(REL_PREFIX) {
+            found.extend(relative_enclosing_inits(rest, importing_file, project_root));
+        }
+        found
     }
 
     fn resolve(&self, specifier: &str, importing_file: &Path, project_root: &Path) -> Option<PathBuf> {
@@ -154,11 +180,52 @@ fn resolve_relative(
     }
 
     if name.is_empty() {
-        // `from . import foo` — target is `foo.py` or `foo/__init__.py` in base
-        return None; // The actual `foo` is the next clause; we can't tell from this regex alone.
+        // `from . import foo`: the package itself; `foo` arrives as its own `rel:N:foo` spec.
+        let init = base.join("__init__.py");
+        return init.is_file().then(|| canonicalize_within(&init, project_root)).flatten();
     }
 
     resolve_dotted(name, &base, project_root)
+}
+
+/// Push the specs for `from <module> import <names>`: the module itself, then
+/// `<module>.<name>` per imported name so a submodule resolves to its own file.
+fn push_from_import(specs: &mut Vec<String>, prefix: &str, module: &str, names: &str) {
+    specs.push(format!("{}{}", prefix, module));
+    let names = names.trim().trim_start_matches('(').trim_end_matches(')');
+    for item in names.split(',') {
+        let Some(name) = item.split_whitespace().next() else {
+            continue;
+        };
+        if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            continue;
+        }
+        let dotted = if module.is_empty() { name.to_string() } else { format!("{}.{}", module, name) };
+        specs.push(format!("{}{}", prefix, dotted));
+    }
+}
+
+/// Every `conftest.py` from a test file's folder up to the project root. Empty
+/// for non-test files: pytest applies conftest fixtures to tests only.
+fn conftests_above(importing_file: &Path, project_root: &Path) -> Vec<PathBuf> {
+    let is_test = importing_file
+        .file_name()
+        .and_then(|f| f.to_str())
+        .is_some_and(crate::affected::is_test_file);
+    if !is_test || !importing_file.starts_with(project_root) {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for dir in importing_file.ancestors().skip(1) {
+        let conftest = dir.join("conftest.py");
+        if conftest.is_file() {
+            found.extend(canonicalize_within(&conftest, project_root));
+        }
+        if dir == project_root {
+            break;
+        }
+    }
+    found
 }
 
 /// Resolve an absolute import (`import foo.bar`) against the package index.
@@ -178,6 +245,45 @@ fn resolve_absolute(
         }
     }
     None
+}
+
+/// The `__init__.py` of each package above `name` (`a` and `a.b` for `a.b.c`): Python runs
+/// them all before the module, so a change to one reaches whoever imports below it.
+fn enclosing_inits(name: &str, index: &HashMap<String, PathBuf>, project_root: &Path) -> Vec<PathBuf> {
+    let parts: Vec<&str> = name.split('.').collect();
+    (1..parts.len())
+        .filter_map(|end| index.get(&parts[..end].join(".")))
+        .filter(|path| path.file_name().is_some_and(|f| f == "__init__.py"))
+        .filter_map(|path| canonicalize_within(path, project_root))
+        .collect()
+}
+
+/// [`enclosing_inits`] for a relative spec (`<levels>:<name>`): the packages between the base
+/// the dots name and the module, and the base with each package above it.
+fn relative_enclosing_inits(spec: &str, importing_file: &Path, project_root: &Path) -> Vec<PathBuf> {
+    let Some((levels, name)) = spec.split_once(':') else {
+        return Vec::new();
+    };
+    let Some(base) = levels
+        .parse::<usize>()
+        .ok()
+        .and_then(|levels| importing_file.ancestors().nth(levels + 1))
+    else {
+        return Vec::new();
+    };
+    let parts: Vec<&str> = name.split('.').filter(|p| !p.is_empty()).collect();
+    let mut dirs: Vec<PathBuf> = (1..parts.len()).map(|end| base.join(parts[..end].join("/"))).collect();
+    for dir in base.ancestors() {
+        if !dir.starts_with(project_root) || !dir.join("__init__.py").is_file() {
+            break;
+        }
+        dirs.push(dir.to_path_buf());
+    }
+    dirs.iter()
+        .map(|dir| dir.join("__init__.py"))
+        .filter(|init| init.is_file())
+        .filter_map(|init| canonicalize_within(&init, project_root))
+        .collect()
 }
 
 /// Walk a dotted name (`foo.bar`) under `base`: try `foo/bar.py`, then
@@ -422,42 +528,42 @@ mod tests {
     fn extracts_simple_import() {
         let src = "import foo";
         let imports = PythonExtractor::new().extract_imports(src);
-        assert_eq!(imports, vec!["abs:foo".to_string()]);
+        assert_eq!(imports, vec!["abs:foo", "conftest"]);
     }
 
     #[test]
     fn extracts_dotted_import() {
         let src = "import foo.bar.baz";
         let imports = PythonExtractor::new().extract_imports(src);
-        assert_eq!(imports, vec!["abs:foo.bar.baz".to_string()]);
+        assert_eq!(imports, vec!["abs:foo.bar.baz", "conftest"]);
     }
 
     #[test]
     fn extracts_from_import() {
         let src = "from foo.bar import baz";
         let imports = PythonExtractor::new().extract_imports(src);
-        assert_eq!(imports, vec!["abs:foo.bar".to_string()]);
+        assert_eq!(imports, vec!["abs:foo.bar", "abs:foo.bar.baz", "conftest"]);
     }
 
     #[test]
     fn extracts_relative_import_one_dot() {
         let src = "from .foo import bar";
         let imports = PythonExtractor::new().extract_imports(src);
-        assert_eq!(imports, vec!["rel:0:foo".to_string()]);
+        assert_eq!(imports, vec!["rel:0:foo", "rel:0:foo.bar", "conftest"]);
     }
 
     #[test]
     fn extracts_relative_import_two_dots() {
         let src = "from ..pkg.foo import bar";
         let imports = PythonExtractor::new().extract_imports(src);
-        assert_eq!(imports, vec!["rel:1:pkg.foo".to_string()]);
+        assert_eq!(imports, vec!["rel:1:pkg.foo", "rel:1:pkg.foo.bar", "conftest"]);
     }
 
     #[test]
     fn ignores_imports_in_comments() {
         let src = "# from fake import x\nfrom real import y";
         let imports = PythonExtractor::new().extract_imports(src);
-        assert_eq!(imports, vec!["abs:real".to_string()]);
+        assert_eq!(imports, vec!["abs:real", "abs:real.y", "conftest"]);
     }
 
     #[test]
@@ -523,6 +629,184 @@ import myapp.models
         );
         assert!(resolved.is_some(), "should resolve mypkg to its __init__.py");
         assert!(resolved.unwrap().ends_with("__init__.py"));
+    }
+
+    fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (rel, body) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+    }
+
+    fn graph_targets(root: &Path, from: &str) -> Vec<PathBuf> {
+        let mut targets = Vec::new();
+        let extractor = PythonExtractor::new();
+        let file = root.join(from);
+        let source = std::fs::read_to_string(&file).unwrap();
+        for spec in extractor.extract_imports(&source) {
+            targets.extend(extractor.resolve_many(&spec, &file, root));
+        }
+        targets.sort();
+        targets.dedup();
+        targets
+    }
+
+    #[test]
+    fn from_package_import_module_resolves_to_the_module_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("pkg/__init__.py", "NAME = 1"),
+                ("pkg/mod.py", ""),
+                ("pkg/sub/__init__.py", ""),
+                ("pkg/a.py", "from pkg import mod, sub"),
+            ],
+        );
+        let targets = graph_targets(dir.path(), "pkg/a.py");
+        assert!(targets.contains(&PathBuf::from("pkg/mod.py")), "{targets:?}");
+        assert!(targets.contains(&PathBuf::from("pkg/sub/__init__.py")), "{targets:?}");
+    }
+
+    #[test]
+    fn from_package_import_name_falls_back_to_package_init() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("pkg/__init__.py", "NAME = 1"),
+                ("pkg/mod.py", ""),
+                ("pkg/a.py", "from pkg import (\n    mod,\n    NAME as n,\n)"),
+            ],
+        );
+        let targets = graph_targets(dir.path(), "pkg/a.py");
+        assert_eq!(
+            targets,
+            vec![PathBuf::from("pkg/__init__.py"), PathBuf::from("pkg/mod.py")]
+        );
+    }
+
+    #[test]
+    fn relative_from_dot_import_resolves_modules_and_init() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("pkg/__init__.py", "NAME = 1"),
+                ("pkg/mod.py", ""),
+                ("pkg/sub/__init__.py", ""),
+                ("pkg/sub/b.py", "from .. import mod, NAME"),
+                ("pkg/a.py", "from . import mod"),
+            ],
+        );
+        assert_eq!(graph_targets(dir.path(), "pkg/a.py"), vec![
+            PathBuf::from("pkg/__init__.py"),
+            PathBuf::from("pkg/mod.py"),
+        ]);
+        assert_eq!(graph_targets(dir.path(), "pkg/sub/b.py"), vec![
+            PathBuf::from("pkg/__init__.py"),
+            PathBuf::from("pkg/mod.py"),
+        ]);
+    }
+
+    #[test]
+    fn test_files_depend_on_every_conftest_above_them() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("conftest.py", ""),
+                ("tests/conftest.py", ""),
+                ("tests/unit/test_x.py", "def test_x(): pass"),
+                ("tests/unit/helper.py", ""),
+            ],
+        );
+        assert_eq!(graph_targets(dir.path(), "tests/unit/test_x.py"), vec![
+            PathBuf::from("conftest.py"),
+            PathBuf::from("tests/conftest.py"),
+        ]);
+        assert!(graph_targets(dir.path(), "tests/unit/helper.py").is_empty());
+    }
+
+    #[test]
+    fn change_to_module_imported_as_from_package_selects_its_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("src/shop/__init__.py", ""),
+                ("src/shop/pricing.py", "def discount(p): return p"),
+                ("src/shop/cart.py", "from shop import pricing"),
+                ("src/shop/checkout.py", "from .cart import Cart"),
+                ("src/shop/utils.py", ""),
+                ("tests/conftest.py", "import pytest\nfrom shop.cart import Cart"),
+                ("tests/test_pricing.py", "from shop.pricing import discount"),
+                ("tests/test_cart.py", "def test_cart(cart): pass"),
+                ("tests/test_checkout.py", "from shop import checkout as co"),
+                ("other/test_utils.py", "from shop.utils import slug"),
+            ],
+        );
+        let (graph, _) = crate::graph::build_graph(dir.path());
+        let reachable = graph.reverse_reachable(Path::new("src/shop/pricing.py"), 3);
+        for test in ["tests/test_pricing.py", "tests/test_cart.py", "tests/test_checkout.py"] {
+            assert!(reachable.contains(Path::new(test)), "{test} missing from {reachable:?}");
+        }
+        assert!(!reachable.contains(Path::new("other/test_utils.py")), "{reachable:?}");
+    }
+
+    #[test]
+    fn change_to_package_init_selects_every_test_importing_below_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("shop/__init__.py", ""),
+                ("shop/util.py", ""),
+                ("shop/payments/__init__.py", ""),
+                ("shop/payments/checkout.py", ""),
+                ("conftest.py", "from shop.util import slug"),
+                ("tests/test_dotted.py", "import shop.util"),
+                ("tests/test_from_module.py", "from shop.util import slug"),
+                ("tests/test_from_pkg.py", "from shop import util"),
+                ("tests/test_checkout.py", "from shop.payments.checkout import total"),
+                ("tests/test_fixture_only.py", "def test_x(items): pass"),
+            ],
+        );
+        let (graph, _) = crate::graph::build_graph(dir.path());
+        let top = graph.reverse_reachable(Path::new("shop/__init__.py"), 3);
+        for test in [
+            "tests/test_dotted.py",
+            "tests/test_from_module.py",
+            "tests/test_from_pkg.py",
+            "tests/test_checkout.py",
+            "tests/test_fixture_only.py",
+        ] {
+            assert!(top.contains(Path::new(test)), "{test} missing from {top:?}");
+        }
+        let sub = graph.reverse_reachable(Path::new("shop/payments/__init__.py"), 3);
+        assert!(sub.contains(Path::new("tests/test_checkout.py")), "{sub:?}");
+        assert!(!sub.contains(Path::new("tests/test_dotted.py")), "{sub:?}");
+    }
+
+    #[test]
+    fn change_to_package_init_reached_by_a_relative_import_selects_its_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                ("pkg/__init__.py", ""),
+                ("pkg/sub/__init__.py", ""),
+                ("pkg/sub/deep/__init__.py", ""),
+                ("pkg/sub/deep/mod.py", ""),
+                ("pkg/sub/api.py", "from .deep.mod import f"),
+                ("tests/test_api.py", "from pkg.sub.api import g"),
+            ],
+        );
+        assert!(graph_targets(dir.path(), "pkg/sub/api.py").contains(&PathBuf::from("pkg/sub/deep/__init__.py")));
+        let (graph, _) = crate::graph::build_graph(dir.path());
+        let reachable = graph.reverse_reachable(Path::new("pkg/sub/deep/__init__.py"), 3);
+        assert!(reachable.contains(Path::new("tests/test_api.py")), "{reachable:?}");
     }
 
     #[test]

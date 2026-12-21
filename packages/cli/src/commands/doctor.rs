@@ -13,26 +13,27 @@ use gaffer_core::GafferCore;
 use crate::config::Config;
 use crate::discovery;
 use crate::framework;
+use crate::git;
 
 fn pass(label: &str, detail: &str) {
-    eprintln!("  {}  {}  {}", "OK".green().bold(), label, detail.dimmed());
+    println!("  {}  {}  {}", "OK".green().bold(), label, detail.dimmed());
 }
 
 fn warn(label: &str, detail: &str) {
-    eprintln!("  {} {}  {}", "WARN".yellow().bold(), label, detail);
+    println!("  {} {}  {}", "WARN".yellow().bold(), label, detail);
 }
 
 fn fail(label: &str, detail: &str) {
-    eprintln!("  {} {}  {}", "FAIL".red().bold(), label, detail);
+    println!("  {} {}  {}", "FAIL".red().bold(), label, detail);
 }
 
 fn info(label: &str, detail: &str) {
-    eprintln!("  {}  {}  {}", "INFO".dimmed(), label, detail.dimmed());
+    println!("  {}  {}  {}", "INFO".dimmed(), label, detail.dimmed());
 }
 
 pub fn run(config: &Config) -> Result<()> {
-    eprintln!("{}", "gaffer doctor".bold());
-    eprintln!();
+    println!("{}", "gaffer doctor".bold());
+    println!();
 
     // 1. Config
     check_config(config);
@@ -55,7 +56,7 @@ pub fn run(config: &Config) -> Result<()> {
     // 7. Version
     check_version();
 
-    eprintln!();
+    println!();
     Ok(())
 }
 
@@ -76,14 +77,8 @@ fn check_config(config: &Config) {
         }
     }
 
-    // Show token source
-    let source_desc = format!("{}", config.sources.token);
-    match &config.token {
-        Some(_) => pass("Token source", &source_desc),
-        None => warn("Token source", "Not configured (local-only mode, no cloud sync)"),
-    }
-
-    info("Root", &format!("{}", config.project_root.display()));
+    // The root `gaffer test` and `--affected` work from: the repository's, else the project's.
+    info("Root", &format!("{}", git::repo_root(&config.project_root).display()));
 
     // Check for orphaned .gaffer/ directories (data.db but no config.toml)
     let gaffer_dir = config.project_root.join(".gaffer");
@@ -99,23 +94,23 @@ fn check_config(config: &Config) {
 }
 
 fn check_database(config: &Config) {
-    let db_path = config.project_root.join(".gaffer/data.db");
+    let db_path = &config.db_path;
     if !db_path.exists() {
-        warn("Database", "No database found. Run `gaffer test` to create one.");
+        warn("Database", &format!("No database at {}. Run `gaffer test` to create one.", db_path.display()));
         return;
     }
 
-    let core = GafferCore::new(GafferConfig {
+    let core = GafferCore::open(GafferConfig {
         token: None,
         api_url: None,
         project_root: config.project_root.to_string_lossy().to_string(),
-    });
+    }, db_path);
 
     match core {
         Ok(core) => {
             match core.query_runs(1) {
                 Ok(runs) => {
-                    let size = std::fs::metadata(&db_path)
+                    let size = std::fs::metadata(db_path)
                         .map(|m| format!("{}KB", m.len() / 1024))
                         .unwrap_or_else(|_| "?".to_string());
                     let run_count = if runs.is_empty() { "no runs" } else { "has data" };
@@ -136,10 +131,10 @@ fn check_token(config: &Config) {
     match &config.token {
         None => match &config.oidc_error {
             Some(reason) => fail("Token", reason),
-            None => info("Token", "Not configured (local-only mode)"),
+            None => warn("Token", "Not configured (local-only mode, no cloud sync)"),
         },
         Some(token) => {
-            let masked = crate::config::mask_token(token);
+            let masked = format!("{} from {}", crate::config::mask_token(token), config.sources.token);
 
             let base_url = config.api_url.as_deref().unwrap_or("https://app.gaffer.sh").trim_end_matches('/');
             let url = format!("{}/api/v1/user/projects", base_url);
@@ -173,7 +168,7 @@ fn check_token(config: &Config) {
 
 fn check_reports(config: &Config) {
     let count = discovery::discover_reports(
-        &config.project_root,
+        &git::repo_root(&config.project_root),
         &config.report_patterns,
         SystemTime::UNIX_EPOCH, // find all matching files, not just fresh ones
     ).len();
@@ -186,11 +181,11 @@ fn check_reports(config: &Config) {
 }
 
 fn check_pending(config: &Config) {
-    let core = GafferCore::new(GafferConfig {
+    let core = GafferCore::open(GafferConfig {
         token: config.token.clone(),
         api_url: config.api_url.clone(),
         project_root: config.project_root.to_string_lossy().to_string(),
-    });
+    }, &config.db_path);
 
     // An open error was already reported by the database check.
     let Ok(core) = core else { return };
@@ -224,12 +219,12 @@ fn exhausted_upload_lines(exhausted: &[ExhaustedUpload]) -> Vec<String> {
 }
 
 fn check_frameworks(config: &Config) {
-    let frameworks = framework::detect_frameworks(&config.project_root);
-    if frameworks.is_empty() {
+    let runners = framework::detect_runners(&git::repo_root(&config.project_root));
+    if runners.is_empty() {
         info("Frameworks", "None detected");
     } else {
-        let names: Vec<String> = frameworks.iter().map(|f| f.to_string()).collect();
-        pass("Frameworks", &names.join(", "));
+        let names: Vec<String> = runners.iter().map(|(r, folders)| framework::runner_label(r, folders)).collect();
+        pass("Frameworks", &names.join("; "));
     }
 }
 

@@ -109,6 +109,7 @@ fn build_test_case(
     outcome: &str,
     duration: &str,
     error_message: Option<String>,
+    error_stack: Option<String>,
 ) -> TestCase {
     let (class_name, method_name) = extract_class_and_method(test_name);
     let full_name = if class_name.is_empty() {
@@ -125,8 +126,9 @@ fn build_test_case(
         status: map_outcome(outcome),
         duration_ms: Some(parse_dotnet_timespan(duration)),
         error_message,
-        error_stack: None,
+        error_stack,
         file_path: None,
+        source_path: None,
         line: None,
         retry_attempt: None,
         started_at: None,
@@ -157,6 +159,7 @@ fn map_outcome(outcome: &str) -> TestStatus {
 enum InsideElement {
     None,
     Message,
+    StackTrace,
 }
 
 pub fn parse_trx(input: &str) -> Result<ParsedReport, String> {
@@ -182,6 +185,7 @@ pub fn parse_trx(input: &str) -> Result<ParsedReport, String> {
     let mut current_outcome = String::new();
     let mut current_duration = String::new();
     let mut current_error_message: Option<String> = None;
+    let mut current_error_stack: Option<String> = None;
     let mut text_buf = String::new();
 
     loop {
@@ -214,6 +218,7 @@ pub fn parse_trx(input: &str) -> Result<ParsedReport, String> {
                         current_duration = get_attr(e, b"duration")
                             .unwrap_or_default();
                         current_error_message = None;
+                        current_error_stack = None;
                     }
                     b"ErrorInfo" if in_unit_test_result => {
                         in_error_info = true;
@@ -221,6 +226,10 @@ pub fn parse_trx(input: &str) -> Result<ParsedReport, String> {
                     b"Message" if in_error_info => {
                         text_buf.clear();
                         inside_element = InsideElement::Message;
+                    }
+                    b"StackTrace" if in_error_info => {
+                        text_buf.clear();
+                        inside_element = InsideElement::StackTrace;
                     }
                     _ => {}
                 }
@@ -238,7 +247,7 @@ pub fn parse_trx(input: &str) -> Result<ParsedReport, String> {
 
                     id_counter += 1;
                     test_cases.push(build_test_case(
-                        id_counter, &test_name, &outcome, &duration, None,
+                        id_counter, &test_name, &outcome, &duration, None, None,
                     ));
                 }
             }
@@ -257,6 +266,7 @@ pub fn parse_trx(input: &str) -> Result<ParsedReport, String> {
                             &current_outcome,
                             &current_duration,
                             current_error_message.take(),
+                            current_error_stack.take(),
                         ));
 
                         in_unit_test_result = false;
@@ -270,6 +280,13 @@ pub fn parse_trx(input: &str) -> Result<ParsedReport, String> {
                         let trimmed = text_buf.trim().to_string();
                         if !trimmed.is_empty() {
                             current_error_message = Some(trimmed);
+                        }
+                        inside_element = InsideElement::None;
+                    }
+                    b"StackTrace" if inside_element == InsideElement::StackTrace => {
+                        let trimmed = text_buf.trim_end().to_string();
+                        if !trimmed.trim().is_empty() {
+                            current_error_stack = Some(trimmed);
                         }
                         inside_element = InsideElement::None;
                     }

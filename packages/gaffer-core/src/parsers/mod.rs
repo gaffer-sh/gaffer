@@ -1,6 +1,9 @@
 //! Report file parsers — delegates detection and parsing to `gaffer_parsers::ParserRegistry`.
 
 use std::path::Path;
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 pub use gaffer_parsers::ResultType;
 use gaffer_parsers::ParserRegistry;
@@ -42,8 +45,29 @@ pub fn parse_report(path: &Path, content: &str) -> Result<ParsedReport, String> 
         Some(Ok(gaffer_parsers::ParseResult::Findings(_))) => {
             Err("File is a SARIF findings report, not a test report".to_string())
         }
+        // A JUnit or TRX file that declares zero tests (Surefire's outer class of `@Nested` tests) holds nothing.
+        Some(Err(_)) if declares_no_tests(&registry, content, filename) => {
+            Ok(ParsedReport { framework: "unknown".to_string(), tests: Vec::new(), duration_ms: None })
+        }
         Some(Err(e)) => Err(e.message),
         None => Err(format!("Unknown report format for {}", path.display())),
+    }
+}
+
+/// A JUnit report whose root element says `tests="0"`, or a TRX whose counters say `total="0"`.
+fn declares_no_tests(registry: &ParserRegistry, content: &str, filename: &str) -> bool {
+    static JUNIT_ROOT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^(?:\s|<\?[^>]*\?>|<!--(?s:.*?)-->)*<testsuites?\s[^>]*\btests\s*=\s*["']0["']"#)
+            .expect("JUNIT_ROOT: invalid regex literal")
+    });
+    static TRX_COUNTERS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"<Counters\s[^>]*\btotal\s*=\s*["']0["']"#).expect("TRX_COUNTERS: invalid regex literal")
+    });
+    let content = content.trim_start_matches('\u{feff}');
+    match registry.detect(content, filename).map(|m| m.parser_id) {
+        Some(id) if id == "junit" => JUNIT_ROOT.is_match(content),
+        Some(id) if id == "trx" => TRX_COUNTERS.is_match(content),
+        _ => false,
     }
 }
 
@@ -82,17 +106,58 @@ fn convert_test_case(tc: gaffer_parsers::types::TestCase) -> TestEvent {
         TestStatus::Flaky => (status::PASSED, Some(true)),
     };
 
+    let (file_path, name, package) = whole_path(tc.source_path, tc.file_path, tc.full_name);
     TestEvent {
-        name: tc.full_name,
+        name,
         status: test_status.to_string(),
         duration: tc.duration_ms.unwrap_or(0) as f64,
-        file_path: tc.file_path,
+        file_path,
         suite: tc.suite,
         line: tc.line,
-        error: tc.error_message,
+        error: error_headline(tc.error_message, tc.error_stack.as_deref(), &tc.name),
+        error_stack: tc.error_stack,
         retry_count: tc.retry_attempt.map(|r| r as i32),
         flaky,
         variant: tc.variant,
+        package,
+    }
+}
+
+/// A path the parser shortened (`/repo/apps/web/src/a.test.ts` to `src/a.test.ts`) comes back
+/// whole, with the cut-off folder as `package`, which the cloud key leaves out again
+/// (`sync::cloud_identity`), so two packages' `src/a.test.ts` stay two tests (GAF-1096).
+fn whole_path(source: Option<String>, file: Option<String>, name: String) -> (Option<String>, String, Option<String>) {
+    let (Some(source), Some(short)) = (source, file.as_deref()) else { return (file, name, None) };
+    let Some(package) = source.strip_suffix(short).and_then(|p| p.strip_suffix('/')).filter(|p| !p.is_empty()) else {
+        return (file, name, None);
+    };
+    let name = match name.strip_prefix(short) {
+        Some(rest) if rest.is_empty() || rest.starts_with(" > ") => format!("{source}{rest}"),
+        _ => name,
+    };
+    let package = package.to_string();
+    (Some(source), name, Some(package))
+}
+
+/// The error a reader sees first: the message, unless it is a placeholder (gotestsum's
+/// `Failed`, a nextest panic header, the test's own name); then the first line of the
+/// body that is neither a placeholder nor go test's `=== RUN` / `--- FAIL` framing.
+fn error_headline(message: Option<String>, stack: Option<&str>, name: &str) -> Option<String> {
+    let informative = |line: &str| {
+        let line = line.trim();
+        !(line.is_empty()
+            || line.eq_ignore_ascii_case("failed")
+            || line.eq_ignore_ascii_case("error")
+            || line == name
+            || (line.starts_with("thread '") && line.contains(" panicked at ")))
+    };
+    let framing = |line: &str| ["=== RUN", "=== PAUSE", "=== CONT", "--- FAIL"].iter().any(|p| line.starts_with(p));
+    match message {
+        Some(m) if informative(&m) => Some(m),
+        m => stack
+            .and_then(|s| s.lines().map(str::trim).find(|l| informative(l) && !framing(l)))
+            .map(str::to_string)
+            .or(m),
     }
 }
 
@@ -359,6 +424,120 @@ mod tests {
         assert_eq!(event.file_path.as_deref(), Some("tests/test_bar.py"));
     }
 
+    fn failed(fixture: &str) -> Vec<TestEvent> {
+        let path = format!("{}/../gaffer-parsers/tests/fixtures/{fixture}", env!("CARGO_MANIFEST_DIR"));
+        let content = std::fs::read_to_string(&path).unwrap();
+        let report = parse_report(Path::new(&path), &content).unwrap();
+        report.tests.into_iter().filter(|t| t.status == "failed").collect()
+    }
+
+    fn errors(tests: &[TestEvent]) -> Vec<&str> {
+        tests.iter().map(|t| t.error.as_deref().unwrap()).collect()
+    }
+
+    #[test]
+    fn gotestsum_failed_placeholder_takes_the_first_line_of_the_body() {
+        let tests = failed("junit-gotestsum-failures.xml");
+        assert_eq!(
+            errors(&tests),
+            [
+                "checkout_test.go:21: gateway timeout: connection reset by peer",
+                "report_test.go:19: known bug: title trims wrong",
+            ]
+        );
+        assert!(tests[0].error_stack.as_deref().unwrap().starts_with("=== RUN   TestFlakyGateway"));
+        assert_eq!(crate::intel::cluster::cluster_failures(&failed_tests(&tests)).len(), 2);
+    }
+
+    fn patterns(fixture: &str) -> Vec<String> {
+        let mut p: Vec<_> = crate::intel::cluster::cluster_failures(&failed_tests(&failed(fixture))).into_iter().map(|c| format!("{} x{}", c.pattern, c.count)).collect();
+        p.sort();
+        p
+    }
+
+    /// GAF-1096: the same message in two files clusters, a different value does not, and no runner frame is in the label.
+    #[test]
+    fn vitest_failures_cluster_on_the_message_without_its_stack() {
+        assert_eq!(
+            patterns("vitest-monorepo-root.json"),
+            [
+                "AssertionError: expected 1 to be 2 // Object.is equality x2",
+                "AssertionError: expected 3 to be 4 // Object.is equality x1",
+                "test is not defined x1",
+            ]
+        );
+    }
+
+    #[test]
+    fn jest_junit_tobe_failures_with_different_values_are_two_clusters() {
+        assert_eq!(
+            patterns("jest-junit-default.xml"),
+            [
+                "Error: expect(received).toBe(expected) // Object.is equality Expected: 0 Received: 1 x1",
+                "Error: expect(received).toBe(expected) // Object.is equality Expected: 5 Received: 4 x1",
+            ]
+        );
+    }
+
+    #[test]
+    fn go_parents_failed_only_by_a_subtest_group_by_package() {
+        assert_eq!(
+            patterns("junit-gotestsum-subtests.xml"),
+            [
+                "Failed tests in example.com/shop/internal/checkout (no error message captured) x1",
+                "Failed tests in example.com/shop/internal/report (no error message captured) x1",
+                "checkout_test.go:23: Due(\"TEN\") = 800, want 900 x1",
+                "report_test.go:24: Line(\"TEN\") = \"due $8.00\", want \"due $9.00\" x1",
+            ]
+        );
+    }
+
+    /// GAF-1096: Surefire writes a `tests="0"` file for the outer class of `@Nested` tests.
+    #[test]
+    fn a_report_with_no_tests_is_empty_not_a_failure() {
+        let path = format!("{}/../gaffer-parsers/tests/fixtures/surefire-nested-outer-empty.xml", env!("CARGO_MANIFEST_DIR"));
+        let report = parse_report(Path::new(&path), &std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(report.tests.is_empty());
+    }
+
+    #[test]
+    fn a_report_that_declares_tests_but_holds_none_still_fails() {
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="com.example.MathTest" time="0.052" tests="3" errors="0" skipped="0" failures="0">
+</testsuite>"#;
+        let err = parse_report(Path::new("TEST-com.example.MathTest.xml"), content).unwrap_err();
+        assert!(err.contains("No test cases found"), "{err}");
+    }
+
+    #[test]
+    fn nextest_panics_cluster_on_the_assertion_not_the_panic_header() {
+        let tests = failed("junit-nextest-panics.xml");
+        assert_eq!(
+            errors(&tests),
+            ["assertion `left == right` failed: shout must trim whitespace", "product must exceed ten"]
+        );
+        assert_eq!(crate::intel::cluster::cluster_failures(&failed_tests(&tests)).len(), 2);
+    }
+
+    #[test]
+    fn surefire_failure_keeps_the_message_and_carries_the_stack_trace() {
+        let tests = failed("junit-surefire-failure.xml");
+        assert_eq!(errors(&tests), ["expected: <2> but was: <1>"]);
+        assert!(tests[0].error_stack.as_deref().unwrap().contains("at com.acme.shop.PricingTest.roundsHalfUp(PricingTest.java:8)"));
+    }
+
+    fn failed_tests(tests: &[TestEvent]) -> Vec<crate::db::FailedTest> {
+        tests
+            .iter()
+            .map(|t| crate::db::FailedTest {
+                name: t.name.clone(),
+                file_path: String::new(),
+                error: t.error.clone().unwrap_or_default(),
+                error_stack: t.error_stack.clone().unwrap_or_default(),
+            })
+            .collect()
+    }
+
     #[test]
     fn convert_test_case_timed_out_maps_to_failed() {
         use gaffer_parsers::types::{TestCase, TestStatus};
@@ -372,6 +551,7 @@ mod tests {
             error_message: Some("Timeout exceeded".to_string()),
             error_stack: None,
             file_path: None,
+            source_path: None,
             line: None,
             retry_attempt: None,
             started_at: None,
@@ -398,6 +578,7 @@ mod tests {
             error_message: None,
             error_stack: None,
             file_path: None,
+            source_path: None,
             line: None,
             retry_attempt: Some(1),
             started_at: None,

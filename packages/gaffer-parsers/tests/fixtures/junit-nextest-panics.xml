@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="10" skipped="0" failures="2" errors="0" uuid="3376b66a-ad12-4082-ad91-60e4dc4ad864" timestamp="2026-12-20T02:10:08.945+00:00" time="0.045">
+    <testsuite name="core-lib" tests="5" skipped="0" errors="0" failures="2">
+        <testcase name="text::tests::shout_trims" classname="core-lib" timestamp="2026-12-20T02:10:08.945+00:00" time="0.017">
+            <failure message="thread &apos;text::tests::shout_trims&apos; (521) panicked at crates/core/src/text.rs:7:24" type="test failure with exit code 101">thread &apos;text::tests::shout_trims&apos; (521) panicked at crates/core/src/text.rs:7:24:
+assertion `left == right` failed: shout must trim whitespace
+  left: &quot; A &quot;
+ right: &quot;A&quot;
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace</failure>
+            <system-out>
+running 1 test
+test text::tests::shout_trims ... FAILED
+
+failures:
+
+failures:
+    text::tests::shout_trims
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+
+</system-out>
+            <system-err>
+thread &apos;text::tests::shout_trims&apos; (521) panicked at crates/core/src/text.rs:7:24:
+assertion `left == right` failed: shout must trim whitespace
+  left: &quot; A &quot;
+ right: &quot;A&quot;
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+        </testcase>
+        <testcase name="math::tests::adds" classname="core-lib" timestamp="2026-12-20T02:10:08.945+00:00" time="0.024"/>
+        <testcase name="parse::tests::rejects_missing_eq" classname="core-lib" timestamp="2026-12-20T02:10:08.945+00:00" time="0.031"/>
+        <testcase name="parse::tests::parses_pair" classname="core-lib" timestamp="2026-12-20T02:10:08.945+00:00" time="0.031"/>
+        <testcase name="math::tests::multiplies" classname="core-lib" timestamp="2026-12-20T02:10:08.945+00:00" time="0.044">
+            <failure message="thread &apos;math::tests::multiplies&apos; (529) panicked at crates/core/src/math.rs:10:23" type="test failure with exit code 101">thread &apos;math::tests::multiplies&apos; (529) panicked at crates/core/src/math.rs:10:23:
+product must exceed ten
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace</failure>
+            <system-out>
+running 1 test
+test math::tests::multiplies ... FAILED
+
+failures:
+
+failures:
+    math::tests::multiplies
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s
+
+</system-out>
+            <system-err>
+thread &apos;math::tests::multiplies&apos; (529) panicked at crates/core/src/math.rs:10:23:
+product must exceed ten
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+</system-err>
+        </testcase>
+    </testsuite>
+    <testsuite name="kvcli::cli_it" tests="1" skipped="0" errors="0" failures="0">
+        <testcase name="runs_binary" classname="kvcli::cli_it" timestamp="2026-12-20T02:10:08.945+00:00" time="0.031"/>
+    </testsuite>
+    <testsuite name="store::store_it" tests="3" skipped="0" errors="0" failures="0">
+        <testcase name="flaky_network" classname="store::store_it" timestamp="2026-12-20T02:10:08.945+00:00" time="0.031"/>
+        <testcase name="loads_fixture" classname="store::store_it" timestamp="2026-12-20T02:10:08.946+00:00" time="0.036"/>
+        <testcase name="loads_lines" classname="store::store_it" timestamp="2026-12-20T02:10:08.946+00:00" time="0.036"/>
+    </testsuite>
+    <testsuite name="store" tests="1" skipped="0" errors="0" failures="0">
+        <testcase name="tests::schema_has_table" classname="store" timestamp="2026-12-20T02:10:08.946+00:00" time="0.032"/>
+    </testsuite>
+</testsuites>

@@ -21,19 +21,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-mod cache;
 mod go;
 mod python;
 mod rust;
 mod typescript;
 mod walker;
 
-pub use cache::GraphCache;
 pub use go::GoExtractor;
 pub use python::PythonExtractor;
-pub use rust::{has_inline_tests as has_inline_rust_tests, RustExtractor};
+pub use rust::{crate_tests as rust_crate_tests, has_inline_tests as has_inline_rust_tests, workspace_crates as rust_workspace_crates, RustExtractor};
 pub use typescript::TypeScriptExtractor;
-pub use walker::{build_graph, build_graph_cached};
+pub use walker::{build_graph, source_extensions, walk_dirs};
 
 /// Per-language import extractor. One impl per language family.
 pub trait ImportExtractor {
@@ -139,10 +137,9 @@ impl ImportGraph {
 }
 
 /// Normalize a path for use as a graph node: forward slashes only, no leading
-/// `./`. Edges hydrated from the SQLite cache arrive as forward-slash strings;
-/// edges from freshly-extracted source arrive as platform-native `PathBuf`s.
-/// Without this normalization the same logical file can produce two distinct
-/// nodes and BFS misses edges bridging the cached and re-extracted halves.
+/// `./`. Callers pass forward-slash paths; extracted edges arrive as
+/// platform-native `PathBuf`s. Without this normalization the same logical
+/// file can produce two distinct nodes and BFS misses the edges between them.
 pub(super) fn canonicalize_relative(p: PathBuf) -> PathBuf {
     let s = p.to_string_lossy();
     let s = s.replace('\\', "/");

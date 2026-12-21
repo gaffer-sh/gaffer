@@ -1,0 +1,83 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<TestRun id="d3c7c2af-8211-40e6-b67d-bf6ad2b0f3dc" name="@48fa06c7937d 2026-12-20 18:22:53" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
+  <Times creation="2026-12-20T18:22:53.3161478+00:00" queuing="2026-12-20T18:22:53.3161478+00:00" start="2026-12-20T18:22:53.0702520+00:00" finish="2026-12-20T18:22:53.3187873+00:00" />
+  <TestSettings name="default" id="1b2e4266-71c7-4d2f-af54-b937353d8758">
+    <Deployment runDeploymentRoot="_48fa06c7937d_2026-12-20_18_22_53" />
+  </TestSettings>
+  <Results>
+    <UnitTestResult executionId="659319c8-40f1-4fd0-9c9f-2d40dcfb3f33" testId="6883055b-60b9-1cd3-b162-6db6e51159b8" testName="Shop.Store.Tests.CartTests.Total_with_tax" computerName="48fa06c7937d" duration="00:00:00.0009828" startTime="2026-12-20T18:22:53.2821402+00:00" endTime="2026-12-20T18:22:53.2821402+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="659319c8-40f1-4fd0-9c9f-2d40dcfb3f33" />
+    <UnitTestResult executionId="0867e0b6-20b6-45ba-9012-022a60a058a6" testId="720a95cd-f507-6812-724e-201368768134" testName="Shop.Shared.SharedTests.Same_name" computerName="48fa06c7937d" duration="00:00:00.0019498" startTime="2026-12-20T18:22:53.2755720+00:00" endTime="2026-12-20T18:22:53.2755785+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="0867e0b6-20b6-45ba-9012-022a60a058a6" />
+    <UnitTestResult executionId="6bd2ecc6-d40a-4f82-a3f6-de72dbde870d" testId="06b02c6e-7ff3-3b5f-04d9-620745265af2" testName="Shop.Store.Tests.CartTests.Count_matches(n: 1)" computerName="48fa06c7937d" duration="00:00:00.0000769" startTime="2026-12-20T18:22:53.2774685+00:00" endTime="2026-12-20T18:22:53.2774685+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="6bd2ecc6-d40a-4f82-a3f6-de72dbde870d" />
+    <UnitTestResult executionId="1f92eedb-331a-41a3-b32f-608302adc864" testId="fdfcadbb-ad7e-8bb4-21bc-0d754759d059" testName="Shop.Store.Tests.CartTests.Count_matches(n: 3)" computerName="48fa06c7937d" duration="00:00:00.0012617" startTime="2026-12-20T18:22:53.2773577+00:00" endTime="2026-12-20T18:22:53.2773577+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Passed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="1f92eedb-331a-41a3-b32f-608302adc864" />
+    <UnitTestResult executionId="1f22e293-5290-4cd1-931f-65df10fb91fd" testId="4c14afdf-1f1a-adcd-2dc3-33b4c77defd5" testName="Shop.Store.Tests.CartTests.Average_of_empty_cart_is_zero" computerName="48fa06c7937d" duration="00:00:00.0026122" startTime="2026-12-20T18:22:53.2818945+00:00" endTime="2026-12-20T18:22:53.2818946+00:00" testType="13cdc9d9-ddb5-4fa4-a97d-d965ccfc6d4b" outcome="Failed" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" relativeResultsDirectory="1f22e293-5290-4cd1-931f-65df10fb91fd">
+      <Output>
+        <ErrorInfo>
+          <Message>System.DivideByZeroException : Attempted to divide by zero.</Message>
+          <StackTrace>   at System.Decimal.DecCalc.VarDecDiv(DecCalc&amp; d1, DecCalc&amp; d2)
+   at System.Decimal.op_Division(Decimal d1, Decimal d2)
+   at Shop.Store.Cart.Average() in /work/proj/src/Shop.Store/Cart.cs:line 9
+   at Shop.Store.Tests.CartTests.Average_of_empty_cart_is_zero() in /work/proj/tests/Shop.Store.Tests/CartTests.cs:line 25
+   at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)</StackTrace>
+        </ErrorInfo>
+      </Output>
+    </UnitTestResult>
+  </Results>
+  <TestDefinitions>
+    <UnitTest name="Shop.Store.Tests.CartTests.Count_matches(n: 1)" storage="/work/proj/tests/shop.store.tests/bin/debug/net8.0/shop.store.tests.dll" id="06b02c6e-7ff3-3b5f-04d9-620745265af2">
+      <Execution id="6bd2ecc6-d40a-4f82-a3f6-de72dbde870d" />
+      <TestMethod codeBase="/work/proj/tests/Shop.Store.Tests/bin/Debug/net8.0/Shop.Store.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner2/netcoreapp" className="Shop.Store.Tests.CartTests" name="Count_matches" />
+    </UnitTest>
+    <UnitTest name="Shop.Store.Tests.CartTests.Count_matches(n: 3)" storage="/work/proj/tests/shop.store.tests/bin/debug/net8.0/shop.store.tests.dll" id="fdfcadbb-ad7e-8bb4-21bc-0d754759d059">
+      <Execution id="1f92eedb-331a-41a3-b32f-608302adc864" />
+      <TestMethod codeBase="/work/proj/tests/Shop.Store.Tests/bin/Debug/net8.0/Shop.Store.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner2/netcoreapp" className="Shop.Store.Tests.CartTests" name="Count_matches" />
+    </UnitTest>
+    <UnitTest name="Shop.Store.Tests.CartTests.Total_with_tax" storage="/work/proj/tests/shop.store.tests/bin/debug/net8.0/shop.store.tests.dll" id="6883055b-60b9-1cd3-b162-6db6e51159b8">
+      <Execution id="659319c8-40f1-4fd0-9c9f-2d40dcfb3f33" />
+      <TestMethod codeBase="/work/proj/tests/Shop.Store.Tests/bin/Debug/net8.0/Shop.Store.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner2/netcoreapp" className="Shop.Store.Tests.CartTests" name="Total_with_tax" />
+    </UnitTest>
+    <UnitTest name="Shop.Store.Tests.CartTests.Average_of_empty_cart_is_zero" storage="/work/proj/tests/shop.store.tests/bin/debug/net8.0/shop.store.tests.dll" id="4c14afdf-1f1a-adcd-2dc3-33b4c77defd5">
+      <Execution id="1f22e293-5290-4cd1-931f-65df10fb91fd" />
+      <TestMethod codeBase="/work/proj/tests/Shop.Store.Tests/bin/Debug/net8.0/Shop.Store.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner2/netcoreapp" className="Shop.Store.Tests.CartTests" name="Average_of_empty_cart_is_zero" />
+    </UnitTest>
+    <UnitTest name="Shop.Shared.SharedTests.Same_name" storage="/work/proj/tests/shop.store.tests/bin/debug/net8.0/shop.store.tests.dll" id="720a95cd-f507-6812-724e-201368768134">
+      <Execution id="0867e0b6-20b6-45ba-9012-022a60a058a6" />
+      <TestMethod codeBase="/work/proj/tests/Shop.Store.Tests/bin/Debug/net8.0/Shop.Store.Tests.dll" adapterTypeName="executor://xunit/VsTestRunner2/netcoreapp" className="Shop.Shared.SharedTests" name="Same_name" />
+    </UnitTest>
+  </TestDefinitions>
+  <TestEntries>
+    <TestEntry testId="6883055b-60b9-1cd3-b162-6db6e51159b8" executionId="659319c8-40f1-4fd0-9c9f-2d40dcfb3f33" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="720a95cd-f507-6812-724e-201368768134" executionId="0867e0b6-20b6-45ba-9012-022a60a058a6" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="06b02c6e-7ff3-3b5f-04d9-620745265af2" executionId="6bd2ecc6-d40a-4f82-a3f6-de72dbde870d" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="fdfcadbb-ad7e-8bb4-21bc-0d754759d059" executionId="1f92eedb-331a-41a3-b32f-608302adc864" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestEntry testId="4c14afdf-1f1a-adcd-2dc3-33b4c77defd5" executionId="1f22e293-5290-4cd1-931f-65df10fb91fd" testListId="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+  </TestEntries>
+  <TestLists>
+    <TestList name="Results Not in a List" id="8c84fa94-04c1-424b-9868-57a2d4851a1d" />
+    <TestList name="All Loaded Results" id="19431567-8539-422a-85d7-44ee4e166bda" />
+  </TestLists>
+  <ResultSummary outcome="Failed">
+    <Counters total="5" executed="5" passed="4" failed="1" error="0" timeout="0" aborted="0" inconclusive="0" passedButRunAborted="0" notRunnable="0" notExecuted="0" disconnected="0" warning="0" completed="0" inProgress="0" pending="0" />
+    <Output>
+      <StdOut>[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v2.5.3.1+6b60a9e56a (64-bit .NET 8.0.34)
+[xUnit.net 00:00:00.02]   Discovering: Shop.Store.Tests
+[xUnit.net 00:00:00.04]   Discovered:  Shop.Store.Tests
+[xUnit.net 00:00:00.04]   Starting:    Shop.Store.Tests
+[xUnit.net 00:00:00.06]       System.DivideByZeroException : Attempted to divide by zero.
+[xUnit.net 00:00:00.06]       Stack Trace:
+[xUnit.net 00:00:00.06]            at System.Decimal.DecCalc.VarDecDiv(DecCalc&amp; d1, DecCalc&amp; d2)
+[xUnit.net 00:00:00.06]            at System.Decimal.op_Division(Decimal d1, Decimal d2)
+[xUnit.net 00:00:00.06]         /work/proj/src/Shop.Store/Cart.cs(9,0): at Shop.Store.Cart.Average()
+[xUnit.net 00:00:00.06]         /work/proj/tests/Shop.Store.Tests/CartTests.cs(25,0): at Shop.Store.Tests.CartTests.Average_of_empty_cart_is_zero()
+[xUnit.net 00:00:00.06]            at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+[xUnit.net 00:00:00.06]            at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+[xUnit.net 00:00:00.07]   Finished:    Shop.Store.Tests
+</StdOut>
+    </Output>
+    <RunInfos>
+      <RunInfo computerName="48fa06c7937d" outcome="Error" timestamp="2026-12-20T18:22:53.2813438+00:00">
+        <Text>[xUnit.net 00:00:00.06]     Shop.Store.Tests.CartTests.Average_of_empty_cart_is_zero [FAIL]</Text>
+      </RunInfo>
+    </RunInfos>
+  </ResultSummary>
+</TestRun>

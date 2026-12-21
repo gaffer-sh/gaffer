@@ -40,6 +40,8 @@ pub struct HistoricalTest {
     /// The run's commit, only when its working tree was clean. `None` means the code
     /// under test is not pinned to a commit, so the run cannot prove flakiness.
     pub clean_commit: Option<String>,
+    /// The run's branch, empty when unknown.
+    pub branch: String,
 }
 
 /// A failed test from the current run, used by failure clustering.
@@ -48,6 +50,7 @@ pub struct FailedTest {
     pub name: String,
     pub file_path: String,
     pub error: String,
+    pub error_stack: String,
 }
 
 const MIGRATION_001: &str = include_str!("migrations/001_init.sql");
@@ -57,10 +60,37 @@ const MIGRATION_004: &str = include_str!("migrations/004_run_status_check.sql");
 const MIGRATION_005: &str = include_str!("migrations/005_run_dirty.sql");
 const MIGRATION_006: &str = include_str!("migrations/006_failure_verdict.sql");
 const MIGRATION_007: &str = include_str!("migrations/007_test_variant.sql");
+const MIGRATION_008: &str = include_str!("migrations/008_error_stack.sql");
+const MIGRATION_009: &str = include_str!("migrations/009_run_affected.sql");
+const MIGRATION_010: &str = include_str!("migrations/010_test_package.sql");
 
 /// How long a connection waits on another `gaffer` process's write lock before
 /// returning SQLITE_BUSY (two `gaffer test` runs in one checkout).
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A CTE naming `whole`: the finished runs that ran the whole suite (GAF-1100). An `--affected`
+/// run is partial, and so is one that ran (passed plus failed) at most half the tests of the
+/// largest of the ten finished runs before it (a plain `pytest one_file`, or a `-t` filter that
+/// reads every test and skips most, GAF-1104). A suite that shrank by half is judged against
+/// its old size until ten runs of the new size have passed.
+const WHOLE_RUNS: &str = "WITH sized AS (
+        SELECT id, affected, COALESCE(passed, 0) + COALESCE(failed, 0) AS n,
+               MAX(COALESCE(passed, 0) + COALESCE(failed, 0)) OVER (ORDER BY started_at ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING) AS prev_max
+        FROM test_runs WHERE status = 'finished' AND COALESCE(passed, 0) + COALESCE(failed, 0) > 0
+    ),
+    whole AS (SELECT id FROM sized WHERE affected = 0 AND (prev_max IS NULL OR n * 2 > prev_max))";
+
+/// The runs on `?1` that can be its baseline, `?2` being the current run. Runs with uncommitted
+/// changes are skipped: their code is not the branch's (GAF-1078). A run whose tree state is
+/// unknown (`dirty` NULL) still counts, so CI without `git status` keeps one. A run that read
+/// no tests is never a baseline. When `?2` is a clean run on the branch itself, runs of its own
+/// commit are skipped too: they are the same code (GAF-1094).
+const BASELINE_RUNS_WHERE: &str = "status = 'finished' AND branch = ?1 AND id != ?2
+       AND COALESCE(total, 0) > 0 AND dirty IS NOT 1
+       AND NOT EXISTS (
+           SELECT 1 FROM test_runs cur
+           WHERE cur.id = ?2 AND cur.branch = r.branch AND cur.dirty = 0 AND cur.commit_sha = r.commit_sha
+       )";
 
 /// Escape SQL LIKE wildcards (`%`, `_`, `\`) in user input so they are matched literally.
 fn escape_like(input: &str) -> String {
@@ -95,15 +125,29 @@ impl Database {
 
         let conn = Connection::open(db_path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-
-        // WAL mode allows concurrent readers (future: MCP server) + single writer (reporter)
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        // CASCADE deletes require foreign_keys to be ON (SQLite has it off by default)
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-
         let db = Database { conn };
-        db.migrate()?;
-        Ok(db)
+
+        // Two processes creating one store at once can deadlock on SQLite's lock upgrade,
+        // which returns SQLITE_BUSY without waiting. The setup is idempotent, so retry it.
+        let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+        loop {
+            match db.set_up() {
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result.map(|()| db),
+            }
+        }
+    }
+
+    fn set_up(&self) -> Result<(), rusqlite::Error> {
+        // WAL mode allows concurrent readers (future: MCP server) + single writer (reporter)
+        self.conn.pragma_update(None, "journal_mode", "WAL")?;
+        // CASCADE deletes require foreign_keys to be ON (SQLite has it off by default)
+        self.conn.pragma_update(None, "foreign_keys", "ON")?;
+        self.migrate()
     }
 
     fn migrate(&self) -> Result<(), rusqlite::Error> {
@@ -146,6 +190,15 @@ impl Database {
         if version < 7 {
             self.apply_additive_migration(MIGRATION_007)?;
         }
+        if version < 8 {
+            self.apply_additive_migration(MIGRATION_008)?;
+        }
+        if version < 9 {
+            self.apply_additive_migration(MIGRATION_009)?;
+        }
+        if version < 10 {
+            self.apply_additive_migration(MIGRATION_010)?;
+        }
 
         Ok(())
     }
@@ -185,6 +238,54 @@ impl Database {
         result
     }
 
+    /// Copy the runs of the store at `legacy` that this one lacks, with their test executions,
+    /// coverage and pending uploads (GAF-1058). Run ids are UUIDs, so a second import copies
+    /// nothing. `legacy` is only read. Returns how many runs were copied.
+    pub fn import_runs_from(&self, legacy: &Path) -> Result<usize, rusqlite::Error> {
+        self.conn.execute("ATTACH DATABASE ?1 AS legacy", params![legacy.to_string_lossy()])?;
+        let copied = self.copy_legacy_runs();
+        let detached = self.conn.execute_batch("DETACH DATABASE legacy");
+        let copied = copied?;
+        detached?;
+        Ok(copied)
+    }
+
+    fn copy_legacy_runs(&self) -> Result<usize, rusqlite::Error> {
+        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE import_ids AS
+             SELECT id FROM legacy.test_runs WHERE id NOT IN (SELECT id FROM main.test_runs)",
+        )?;
+        for (table, key) in [
+            ("test_runs", "id"),
+            ("test_executions", "run_id"),
+            ("coverage_reports", "run_id"),
+            ("pending_uploads", "run_id"),
+        ] {
+            // Columns both schemas have, so an older legacy file copies too. Child row ids are renumbered.
+            let columns: Vec<String> = tx
+                .prepare(
+                    "SELECT '\"' || name || '\"' FROM pragma_table_info(?1, 'main')
+                     WHERE (name != 'id' OR ?1 = 'test_runs')
+                       AND name IN (SELECT name FROM pragma_table_info(?1, 'legacy'))",
+                )?
+                .query_map(params![table], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            let columns = columns.join(", ");
+            tx.execute(
+                &format!(
+                    "INSERT INTO main.{table} ({columns}) SELECT {columns} FROM legacy.{table}
+                     WHERE {key} IN (SELECT id FROM temp.import_ids)"
+                ),
+                [],
+            )?;
+        }
+        let copied: i64 = tx.query_row("SELECT COUNT(*) FROM temp.import_ids", [], |row| row.get(0))?;
+        tx.execute_batch("DROP TABLE temp.import_ids")?;
+        tx.commit()?;
+        Ok(copied as usize)
+    }
+
     /// Insert a new test run in "running" state. Called by GafferCore::start_run.
     pub fn insert_run(
         &self,
@@ -213,8 +314,8 @@ impl Database {
     /// Optional fields (retry_count, flaky) default to 0/false when None.
     pub fn insert_test(&self, run_id: &str, test: &TestEvent) -> Result<(), rusqlite::Error> {
         self.conn.execute(
-            "INSERT INTO test_executions (run_id, name, status, duration_ms, file_path, error_message, retry_count, flaky, suite, line, variant)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO test_executions (run_id, name, status, duration_ms, file_path, error_message, retry_count, flaky, suite, line, variant, error_stack, package)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 run_id,
                 test.name,
@@ -227,6 +328,8 @@ impl Database {
                 test.suite,
                 test.line,
                 test.variant,
+                test.error_stack,
+                test.package,
             ],
         )?;
         Ok(())
@@ -324,6 +427,21 @@ impl Database {
         Ok(())
     }
 
+    /// Mark a run as made with `--affected`, so the health trend leaves it out.
+    pub fn mark_run_affected(&self, run_id: &str) -> Result<(), rusqlite::Error> {
+        self.conn.execute("UPDATE test_runs SET affected = 1 WHERE id = ?1", params![run_id])?;
+        Ok(())
+    }
+
+    /// Whether the run ran the whole suite (see [`WHOLE_RUNS`]).
+    pub fn is_run_whole(&self, run_id: &str) -> Result<bool, rusqlite::Error> {
+        self.conn.query_row(
+            &format!("{WHOLE_RUNS} SELECT EXISTS (SELECT 1 FROM whole WHERE id = ?1)"),
+            params![run_id],
+            |row| row.get(0),
+        )
+    }
+
     /// Read back the started_at timestamp for a run (needed for RunReport).
     pub fn get_run_started_at(&self, run_id: &str) -> Result<String, rusqlite::Error> {
         self.conn.query_row(
@@ -377,22 +495,32 @@ impl Database {
         &self,
         run_limit: u32,
     ) -> Result<Vec<HistoricalTest>, rusqlite::Error> {
+        self.historical_test_results(run_limit, None)
+    }
+
+    /// `get_historical_test_results` over the runs of `branch` only, so runs on other
+    /// branches do not push the branch's own history out of the window (GAF-1100).
+    pub fn get_branch_test_results(&self, branch: &str, run_limit: u32) -> Result<Vec<HistoricalTest>, rusqlite::Error> {
+        self.historical_test_results(run_limit, Some(branch))
+    }
+
+    fn historical_test_results(&self, run_limit: u32, branch: Option<&str>) -> Result<Vec<HistoricalTest>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             "SELECT te.name, te.status, te.duration_ms, COALESCE(te.file_path, ''), tr.id, tr.started_at, te.error_message,
-                    CASE WHEN tr.dirty = 0 THEN tr.commit_sha END
+                    CASE WHEN tr.dirty = 0 THEN tr.commit_sha END, COALESCE(tr.branch, '')
              FROM test_executions te
              JOIN test_runs tr ON te.run_id = tr.id
              WHERE tr.status = 'finished'
                AND tr.id IN (
                    SELECT id FROM test_runs
-                   WHERE status = 'finished' AND COALESCE(total, 0) > 0
+                   WHERE status = 'finished' AND COALESCE(total, 0) > 0 AND (?2 IS NULL OR branch = ?2)
                    ORDER BY started_at DESC
                    LIMIT ?1
                )
              ORDER BY tr.started_at ASC, te.name ASC",
         )?;
 
-        let rows = stmt.query_map(params![run_limit], |row| {
+        let rows = stmt.query_map(params![run_limit, branch], |row| {
             Ok(HistoricalTest {
                 name: row.get(0)?,
                 status: row.get(1)?,
@@ -402,6 +530,7 @@ impl Database {
                 started_at: row.get(5)?,
                 error_message: row.get(6)?,
                 clean_commit: row.get(7)?,
+                branch: row.get(8)?,
             })
         })?;
 
@@ -414,7 +543,7 @@ impl Database {
         run_id: &str,
     ) -> Result<Vec<FailedTest>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT name, COALESCE(file_path, ''), COALESCE(error_message, '')
+            "SELECT name, COALESCE(file_path, ''), COALESCE(error_message, ''), COALESCE(error_stack, '')
              FROM test_executions
              WHERE run_id = ?1 AND status = 'failed'",
         )?;
@@ -424,25 +553,29 @@ impl Database {
                 name: row.get(0)?,
                 file_path: row.get(1)?,
                 error: row.get(2)?,
+                error_stack: row.get(3)?,
             })
         })?;
 
         rows.collect()
     }
 
-    /// Compute a simplified health score from the most recent finished run
-    /// (excluding `exclude_run_id`). Used for trend comparison (improving/declining/stable).
+    /// Compute a simplified health score from the most recent whole-suite run
+    /// (excluding `exclude_run_id`). Used for trend comparison.
     /// Returns None if no previous finished run exists.
     pub fn get_previous_health_score(
         &self,
         exclude_run_id: &str,
     ) -> Result<Option<f64>, rusqlite::Error> {
         let result: Result<(i32, i32), _> = self.conn.query_row(
-            "SELECT total, passed
-             FROM test_runs
-             WHERE status = 'finished' AND id != ?1 AND COALESCE(total, 0) > 0
-             ORDER BY started_at DESC
-             LIMIT 1",
+            &format!(
+                "{WHOLE_RUNS} SELECT COALESCE(passed, 0) + COALESCE(failed, 0), passed
+                 FROM test_runs
+                 WHERE id IN (SELECT id FROM whole) AND id != ?1
+                   AND COALESCE(passed, 0) + COALESCE(failed, 0) > 0
+                 ORDER BY started_at DESC
+                 LIMIT 1"
+            ),
             params![exclude_run_id],
             |row| {
                 Ok((
@@ -453,13 +586,13 @@ impl Database {
         );
 
         match result {
-            Ok((total, passed)) => {
-                if total == 0 {
+            Ok((executed, passed)) => {
+                if executed == 0 {
                     Ok(None)
                 } else {
                     // Simplified health score for trend comparison:
                     // pass_rate * 0.6 + stability(100) * 0.3 + neutral_trend(50) * 0.1
-                    let pass_rate = (passed as f64 / total as f64) * 100.0;
+                    let pass_rate = (passed as f64 / executed as f64) * 100.0;
                     let score = pass_rate * 0.6 + 100.0 * 0.3 + 50.0 * 0.1;
                     Ok(Some(score.clamp(0.0, 100.0)))
                 }
@@ -515,7 +648,7 @@ impl Database {
         run_id: &str,
     ) -> Result<Vec<TestEvent>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT name, status, duration_ms, file_path, error_message, retry_count, flaky, suite, line, variant
+            "SELECT name, status, duration_ms, file_path, error_message, retry_count, flaky, suite, line, variant, error_stack, package
              FROM test_executions WHERE run_id = ?1",
         )?;
 
@@ -531,6 +664,8 @@ impl Database {
                 suite: row.get(7)?,
                 line: row.get(8)?,
                 variant: row.get(9)?,
+                error_stack: row.get(10)?,
+                package: row.get(11)?,
             })
         })?;
 
@@ -718,14 +853,14 @@ impl Database {
     // Query subcommand queries — consumed by `gaffer query` via GafferCore
     // -----------------------------------------------------------------------
 
-    /// List recent finished runs, ordered by most recent first.
+    /// List recent finished and interrupted runs, ordered by most recent first.
     pub fn get_recent_runs(&self, limit: u32) -> Result<Vec<RecentRun>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             "SELECT id, branch, commit_sha, framework, started_at,
                     COALESCE(finished_at, started_at),
                     COALESCE(total, 0), COALESCE(passed, 0), COALESCE(failed, 0),
-                    COALESCE(skipped, 0), COALESCE(duration_ms, 0.0)
-             FROM test_runs WHERE status = 'finished'
+                    COALESCE(skipped, 0), COALESCE(duration_ms, 0.0), status
+             FROM test_runs WHERE status IN ('finished', 'interrupted')
              ORDER BY started_at DESC LIMIT ?1",
         )?;
 
@@ -742,13 +877,14 @@ impl Database {
                 failed: row.get(8)?,
                 skipped: row.get(9)?,
                 duration_ms: row.get(10)?,
+                status: row.get(11)?,
             })
         })?;
 
         rows.collect()
     }
 
-    /// Get pass/fail history for a specific test (name matched with LIKE).
+    /// Get pass/fail history for a specific test: the name, or the `file > name` form, matched with LIKE.
     pub fn get_test_history(
         &self,
         test_pattern: &str,
@@ -756,10 +892,11 @@ impl Database {
     ) -> Result<Vec<TestHistoryEntry>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             "SELECT te.name, te.status, te.duration_ms, te.error_message,
-                    tr.branch, tr.commit_sha, tr.started_at
+                    tr.branch, tr.commit_sha, tr.started_at, te.file_path
              FROM test_executions te
              JOIN test_runs tr ON te.run_id = tr.id
-             WHERE tr.status = 'finished' AND te.name LIKE ?1 ESCAPE '\\'
+             WHERE tr.status = 'finished'
+               AND (te.name LIKE ?1 ESCAPE '\\' OR te.file_path || ' > ' || te.name LIKE ?1 ESCAPE '\\')
              ORDER BY tr.started_at DESC LIMIT ?2",
         )?;
 
@@ -773,6 +910,7 @@ impl Database {
                 branch: row.get(4)?,
                 commit_sha: row.get(5)?,
                 started_at: row.get(6)?,
+                file_path: row.get(7)?,
             })
         })?;
 
@@ -791,7 +929,7 @@ impl Database {
              FROM test_executions te
              JOIN test_runs tr ON te.run_id = tr.id
              WHERE tr.status = 'finished' AND te.status = 'failed'
-               AND (te.name LIKE ?1 ESCAPE '\\' OR te.error_message LIKE ?1 ESCAPE '\\')
+               AND (te.name LIKE ?1 ESCAPE '\\' OR te.error_message LIKE ?1 ESCAPE '\\' OR te.error_stack LIKE ?1 ESCAPE '\\')
              ORDER BY tr.started_at DESC LIMIT ?2",
         )?;
 
@@ -819,27 +957,19 @@ impl Database {
     // Comparison queries — consumed by compare_run() in lib.rs
     // -----------------------------------------------------------------------
 
-    /// Get the most recent finished run on a specific branch.
-    /// Excludes `exclude_run_id` to handle same-branch comparison
-    /// where the current run would otherwise be its own baseline. When that run was
-    /// clean, clean runs of the same commit are skipped too: they ran the same code,
-    /// so a different result there is flakiness, not a regression.
+    /// Get the most recent run on `branch` that can be the baseline of `exclude_run_id`
+    /// (see [`BASELINE_RUNS_WHERE`]) and ran the whole suite (see [`WHOLE_RUNS`], GAF-1103).
     pub fn get_latest_run_for_branch(
         &self,
         branch: &str,
         exclude_run_id: &str,
     ) -> Result<Option<(String, RunSummary)>, rusqlite::Error> {
         let result = self.conn.query_row(
-            "SELECT id, total, passed, failed, skipped, COALESCE(duration_ms, 0.0)
-             FROM test_runs
-             WHERE status = 'finished' AND branch = ?1 AND id != ?2
-               AND total IS NOT NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM test_runs cur
-                   WHERE cur.id = ?2 AND cur.dirty = 0 AND test_runs.dirty = 0
-                     AND cur.commit_sha = test_runs.commit_sha
-               )
-             ORDER BY started_at DESC LIMIT 1",
+            &format!(
+                "{WHOLE_RUNS} SELECT id, total, passed, failed, skipped, COALESCE(duration_ms, 0.0)
+                 FROM test_runs r WHERE {BASELINE_RUNS_WHERE} AND id IN (SELECT id FROM whole)
+                 ORDER BY started_at DESC LIMIT 1"
+            ),
             params![branch, exclude_run_id],
             |row| {
                 Ok((
@@ -861,6 +991,17 @@ impl Database {
         }
     }
 
+    /// The newest `limit` runs that can be the baseline of `exclude_run_id` on `branch`,
+    /// newest first, each with whether it ran the whole suite (see [`WHOLE_RUNS`]).
+    pub fn get_baseline_runs(&self, branch: &str, exclude_run_id: &str, limit: u32) -> Result<Vec<(String, bool)>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{WHOLE_RUNS} SELECT id, id IN (SELECT id FROM whole) FROM test_runs r WHERE {BASELINE_RUNS_WHERE}
+             ORDER BY started_at DESC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(params![branch, exclude_run_id, limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
     /// Get (file_path, name, status) for a run — lightweight, for comparison only.
     pub fn get_test_statuses_for_run(
         &self,
@@ -876,13 +1017,17 @@ impl Database {
     }
 
     /// Get the latest finished run that carried tests, for health score computation.
-    /// Zero-test runs are skipped: they are a delivery outcome, not a test outcome.
-    /// Returns (run_id, total, passed) or None if no such run exists.
+    /// Runs where no test passed or failed are skipped: zero-test runs are a delivery outcome.
+    /// Partial runs (`--affected`, or far fewer tests than the runs before) are skipped too.
+    /// Returns (run_id, passed + failed, passed) or None if no such run exists.
     pub fn get_latest_run_summary(&self) -> Result<Option<(String, i32, i32)>, rusqlite::Error> {
         let result = self.conn.query_row(
-            "SELECT id, COALESCE(total, 0), COALESCE(passed, 0)
-             FROM test_runs WHERE status = 'finished' AND COALESCE(total, 0) > 0
-             ORDER BY started_at DESC LIMIT 1",
+            &format!(
+                "{WHOLE_RUNS} SELECT id, COALESCE(passed, 0) + COALESCE(failed, 0), COALESCE(passed, 0)
+                 FROM test_runs WHERE id IN (SELECT id FROM whole)
+                   AND COALESCE(passed, 0) + COALESCE(failed, 0) > 0
+                 ORDER BY started_at DESC LIMIT 1"
+            ),
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         );
@@ -894,10 +1039,11 @@ impl Database {
     }
 
     /// Count finished runs started at or after `since` (RFC 3339) that delivered no tests.
+    /// `--affected` runs are left out: gaffer chose their commands, and their summary names the setup.
     pub fn count_zero_test_runs_since(&self, since: &str) -> Result<u32, rusqlite::Error> {
         self.conn.query_row(
             "SELECT COUNT(*) FROM test_runs
-             WHERE status = 'finished' AND COALESCE(total, 0) = 0 AND started_at >= ?1",
+             WHERE status = 'finished' AND COALESCE(total, 0) = 0 AND affected = 0 AND started_at >= ?1",
             params![since],
             |row| row.get(0),
         )
@@ -978,11 +1124,13 @@ mod tests {
             duration,
             file_path: Some("src/auth.test.ts".to_string()),
             error: None,
+            error_stack: None,
             retry_count: None,
             flaky: None,
             suite: None,
             line: None,
             variant: None,
+            package: None,
         }
     }
 
@@ -1150,6 +1298,7 @@ mod tests {
         // The rebuild's hardcoded column list must keep every v3 column; 005 then adds `dirty`.
         let mut expected = v3_columns;
         expected.push("dirty".to_string());
+        expected.push("affected".to_string());
         assert_eq!(test_runs_columns(&db), expected);
 
         assert_eq!(get_run_row(&db, "done").0, "finished");
@@ -1161,7 +1310,7 @@ mod tests {
             .conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 10);
         // Foreign keys are back on, so deleting a run still cascades.
         db.conn.execute("DELETE FROM test_runs WHERE id = 'done'", []).unwrap();
         assert_eq!(db.get_test_count("done").unwrap(), 0);
@@ -1367,11 +1516,13 @@ mod tests {
             duration: 200.0,
             file_path: Some("src/auth.test.ts".to_string()),
             error: Some("Expected 200, got 401".to_string()),
+            error_stack: None,
             retry_count: Some(2),
             flaky: Some(true),
             suite: None,
             line: None,
             variant: None,
+            package: None,
         };
         db.insert_test("run-1", &test).unwrap();
 
@@ -1402,11 +1553,13 @@ mod tests {
             duration: 50.0,
             file_path: None,
             error: None,
+            error_stack: None,
             retry_count: None,
             flaky: None,
             suite: None,
             line: None,
             variant: None,
+            package: None,
         };
         db.insert_test("run-1", &test).unwrap();
 
@@ -2098,6 +2251,20 @@ mod tests {
     }
 
     #[test]
+    fn search_failures_matches_the_error_stack() {
+        let (db, _dir) = test_db();
+        insert_finished_run(&db, "run-1", "2026-01-01T10:00:00Z", 1, 0, 1);
+        let mut t = sample_test("pricing > roundsHalfUp", status::FAILED, 100.0);
+        t.error = Some("expected: <2> but was: <1>".to_string());
+        t.error_stack = Some("at com.acme.shop.PricingTest.roundsHalfUp(PricingTest.java:8)".to_string());
+        db.insert_test("run-1", &t).unwrap();
+
+        let results = db.search_failures("PricingTest.java", 50).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(db.get_test_executions_for_run("run-1").unwrap()[0].error_stack, t.error_stack);
+    }
+
+    #[test]
     fn search_failures_underscore_is_literal() {
         let (db, _dir) = test_db();
         insert_finished_run(&db, "run-1", "2026-01-01T10:00:00Z", 2, 0, 2);
@@ -2182,6 +2349,8 @@ mod tests {
         insert_finished_run(&db, "old-empty", "2026-01-01T10:00:00Z", 0, 0, 0);
         insert_finished_run(&db, "new-empty", "2026-01-09T10:00:00Z", 0, 0, 0);
         insert_finished_run(&db, "new-full", "2026-01-09T11:00:00Z", 5, 5, 0);
+        insert_finished_run(&db, "new-affected-empty", "2026-01-09T12:00:00Z", 0, 0, 0);
+        db.mark_run_affected("new-affected-empty").unwrap();
 
         assert_eq!(db.count_zero_test_runs_since("2026-01-05T00:00:00+00:00").unwrap(), 1);
     }
@@ -2281,6 +2450,28 @@ mod tests {
     }
 
     #[test]
+    fn get_latest_run_for_branch_skips_partial_runs() {
+        let (db, _dir) = test_db();
+        insert_finished_run_on_branch(&db, "full", "main", "2026-01-01T10:00:00Z", 9, 8, 1);
+        insert_finished_run_on_branch(&db, "one-file", "main", "2026-01-02T10:00:00Z", 1, 1, 0);
+
+        let (id, summary) = db.get_latest_run_for_branch("main", "exclude-none").unwrap().unwrap();
+        assert_eq!(id, "full");
+        assert_eq!(summary.total, 9);
+    }
+
+    /// GAF-1104: a run that read the whole suite but skipped most of it by a name filter is partial.
+    #[test]
+    fn a_run_whose_tests_were_mostly_skipped_is_not_a_baseline() {
+        let (db, _dir) = test_db();
+        insert_finished_run_on_branch(&db, "full", "main", "2026-01-01T10:00:00Z", 3, 2, 1);
+        insert_finished_run_on_branch(&db, "filtered", "main", "2026-01-02T10:00:00Z", 3, 1, 0);
+
+        assert_eq!(db.get_latest_run_for_branch("main", "exclude-none").unwrap().unwrap().0, "full");
+        assert_eq!(db.get_baseline_runs("main", "exclude-none", 5).unwrap(), vec![("filtered".to_string(), false), ("full".to_string(), true)]);
+    }
+
+    #[test]
     fn get_test_statuses_for_run_returns_all_statuses() {
         let (db, _dir) = test_db();
         db.insert_run("run-1", &sample_metadata(), "2026-01-01T10:00:00Z").unwrap();
@@ -2302,5 +2493,25 @@ mod tests {
         let (db, _dir) = test_db();
         let statuses = db.get_test_statuses_for_run("nonexistent").unwrap();
         assert!(statuses.is_empty());
+    }
+
+    /// GAF-1058: two worktrees' first runs create the shared store at the same moment.
+    #[test]
+    fn two_connections_can_create_one_store_at_once() {
+        for i in 0..50 {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("gaffer").join("data.db");
+            let opens: Vec<_> = (0..2)
+                .map(|_| {
+                    let path = path.clone();
+                    std::thread::spawn(move || Database::open(&path).map(|_| ()).map_err(|e| e.to_string()))
+                })
+                .collect();
+            for open in opens {
+                if let Err(e) = open.join().unwrap() {
+                    panic!("attempt {i}: {e}");
+                }
+            }
+        }
     }
 }

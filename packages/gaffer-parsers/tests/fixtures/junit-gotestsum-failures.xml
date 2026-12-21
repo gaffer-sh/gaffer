@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="14" failures="2" errors="0" time="1.414506">
+	<testsuite tests="0" failures="0" time="0.000000" name="example.com/shop/cmd/app" timestamp="2026-12-20T02:10:37Z">
+		<properties>
+			<property name="go.version" value="go1.23.12 linux/arm64"></property>
+		</properties>
+	</testsuite>
+	<testsuite tests="2" failures="0" time="0.006000" name="example.com/shop/internal/cart" timestamp="2026-12-20T02:10:37Z">
+		<properties>
+			<property name="go.version" value="go1.23.12 linux/arm64"></property>
+		</properties>
+		<testcase classname="example.com/shop/internal/cart" name="TestTotal" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/cart" name="TestEmpty" time="0.000000"></testcase>
+	</testsuite>
+	<testsuite tests="2" failures="1" time="0.004000" name="example.com/shop/internal/checkout" timestamp="2026-12-20T02:10:37Z">
+		<properties>
+			<property name="go.version" value="go1.23.12 linux/arm64"></property>
+		</properties>
+		<testcase classname="example.com/shop/internal/checkout" name="TestFlakyGateway" time="0.000000">
+			<failure message="Failed" type="">=== RUN   TestFlakyGateway&#xA;    checkout_test.go:21: gateway timeout: connection reset by peer&#xA;--- FAIL: TestFlakyGateway (0.00s)&#xA;</failure>
+		</testcase>
+		<testcase classname="example.com/shop/internal/checkout" name="TestCharge" time="0.000000"></testcase>
+	</testsuite>
+	<testsuite tests="7" failures="0" time="0.005000" name="example.com/shop/internal/money" timestamp="2026-12-20T02:10:37Z">
+		<properties>
+			<property name="go.version" value="go1.23.12 linux/arm64"></property>
+		</properties>
+		<testcase classname="example.com/shop/internal/money" name="TestAdd" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestPercent/ten_percent" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestPercent/zero" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestPercent/rounds_down" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestPercent/full" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestPercent" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestString" time="0.000000"></testcase>
+	</testsuite>
+	<testsuite tests="3" failures="1" time="0.310000" name="example.com/shop/internal/report" timestamp="2026-12-20T02:10:37Z">
+		<properties>
+			<property name="go.version" value="go1.23.12 linux/arm64"></property>
+		</properties>
+		<testcase classname="example.com/shop/internal/report" name="TestKnownBug" time="0.000000">
+			<failure message="Failed" type="">=== RUN   TestKnownBug&#xA;    report_test.go:19: known bug: title trims wrong&#xA;--- FAIL: TestKnownBug (0.00s)&#xA;</failure>
+		</testcase>
+		<testcase classname="example.com/shop/internal/report" name="TestTitle" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/report" name="TestSlowRender" time="0.300000"></testcase>
+	</testsuite>
+</testsuites>

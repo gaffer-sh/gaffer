@@ -76,6 +76,8 @@ pub struct Config {
     pub token: Option<String>,
     pub api_url: Option<String>,
     pub project_root: PathBuf,
+    /// The local run store, from `git::store_path`. `main` sets it after `resolve`.
+    pub db_path: PathBuf,
     pub report_patterns: Vec<String>,
     pub sources: ConfigSources,
     /// Why the GitHub Actions OIDC exchange failed, when it was tried (no
@@ -241,6 +243,7 @@ impl Config {
         Config {
             token,
             api_url,
+            db_path: project_root.join(".gaffer").join("data.db"),
             project_root,
             report_patterns,
             sources: ConfigSources {

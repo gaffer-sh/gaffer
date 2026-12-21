@@ -33,7 +33,7 @@ fn list(config: &Config) -> Result<()> {
     let api_url_display = config
         .api_url
         .as_deref()
-        .unwrap_or("https://app.gaffer.sh (default)");
+        .unwrap_or("https://app.gaffer.sh");
     println!(
         "  {}  {}  ({})",
         "api_url:".bold(),
@@ -59,6 +59,7 @@ fn list(config: &Config) -> Result<()> {
         "project_root:".bold(),
         config.project_root.display(),
     );
+    println!("  {}  {}", "store:".bold(), config.db_path.display());
 
     // Config files checked
     println!();
@@ -74,7 +75,7 @@ fn list(config: &Config) -> Result<()> {
         println!("    {} {}  (not found)", "✗".dimmed(), path.display());
     }
     if not_found.len() > 4 {
-        println!("    {} ... and {} more checked", "✗".dimmed(), not_found.len() - 4);
+        println!("      ({} more paths checked, none found)", not_found.len() - 4);
     }
 
     match &config.sources.global_config_path {

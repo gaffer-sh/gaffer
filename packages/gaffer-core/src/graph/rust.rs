@@ -4,13 +4,13 @@
 //!
 //! 1. `mod foo;` declarations → file edge to sibling `foo.rs` or `foo/mod.rs`.
 //!    Forms the module tree within a single crate.
-//! 2. `use <crate_name>::...` where `<crate_name>` matches a workspace crate
-//!    → coarse edges to **all** source files in that crate's `src/`. Without
-//!    name resolution we can't tell which symbol the `use` actually pulls
-//!    from, so we connect to the whole crate. Over-approximate but useful:
-//!    a Cargo `tests/foo.rs` integration test that does
-//!    `use gaffer_parsers::*;` becomes connected to every file in
-//!    `packages/gaffer-parsers/src/`.
+//! 2. `use <crate_name>::...` or an inline `<crate_name>::path`, where
+//!    `<crate_name>` is a workspace crate (its `[lib] name`, else its
+//!    `[package] name` with `-` as `_`) → edge to that crate's `lib.rs`,
+//!    whose `mod` edges reach the rest of the crate.
+//! 3. Every file under a crate's `tests/` → edge to that crate's own entry
+//!    file: Cargo links integration tests against the crate (and builds its
+//!    binaries for them) whether or not the test names it.
 //!
 //! Inline `#[cfg(test)] mod tests` blocks are handled separately as a
 //! "self-test" strategy in `affected.rs`, not via the import graph (a file
@@ -31,6 +31,8 @@ use super::ImportExtractor;
 /// passes these back to `resolve()` for path resolution.
 const MOD_PREFIX: &str = "mod:";
 const USE_PREFIX: &str = "use:";
+/// Emitted for every file; resolves only for files under a crate's `tests/`.
+const OWN_CRATE: &str = "integration-test:";
 
 pub struct RustExtractor {
     /// Lazy workspace crate index — built once on first `resolve()` call,
@@ -45,15 +47,15 @@ impl RustExtractor {
         }
     }
 
-    /// Get or build the workspace crate index: crate name (underscored) → src/ dir.
-    fn ensure_index(&self, project_root: &Path) -> HashMap<String, PathBuf> {
-        let mut guard = self.crate_index.lock().expect("crate_index lock");
-        if let Some(idx) = guard.as_ref() {
-            return idx.clone();
-        }
-        let idx = build_crate_index(project_root);
-        *guard = Some(idx.clone());
-        idx
+    /// Look up a crate's src/ dir in the workspace crate index (crate name,
+    /// underscored → src/ dir), building the index on first use.
+    fn crate_src_dir(&self, crate_name: &str, project_root: &Path) -> Option<PathBuf> {
+        // A poisoned lock still holds a usable index: dropping it would silently lose every cross-crate edge.
+        let mut guard = self.crate_index.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get_or_insert_with(|| build_crate_index(project_root))
+            .get(crate_name)
+            .cloned()
     }
 }
 
@@ -83,6 +85,15 @@ fn use_regex() -> &'static Regex {
     })
 }
 
+fn path_head_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // The first segment of an inline path such as `corelib::text::shout`:
+        // a lowercase identifier followed by `::` and not preceded by `::`.
+        Regex::new(r"(?:^|[^:A-Za-z0-9_])([a-z_][a-z0-9_]*)::").unwrap()
+    })
+}
+
 impl ImportExtractor for RustExtractor {
     fn extensions(&self) -> &'static [&'static str] {
         &["rs"]
@@ -98,17 +109,24 @@ impl ImportExtractor for RustExtractor {
             }
         }
 
-        for caps in use_regex().captures_iter(&cleaned) {
-            if let Some(seg) = caps.get(1) {
-                let head = seg.as_str();
-                // Skip within-crate references — covered by mod tree.
-                if matches!(head, "crate" | "self" | "super" | "std" | "core" | "alloc") {
-                    continue;
-                }
-                specifiers.push(format!("{}{}", USE_PREFIX, head));
+        // Heads that are not workspace crates (local modules, external
+        // crates) resolve to nothing, so over-collecting here is harmless.
+        let heads = use_regex()
+            .captures_iter(&cleaned)
+            .chain(path_head_regex().captures_iter(&cleaned))
+            .filter_map(|caps| caps.get(1).map(|m| m.as_str()));
+        for head in heads {
+            // Skip within-crate references — covered by mod tree.
+            if matches!(head, "crate" | "self" | "super" | "std" | "core" | "alloc") {
+                continue;
+            }
+            let spec = format!("{}{}", USE_PREFIX, head);
+            if !specifiers.contains(&spec) {
+                specifiers.push(spec);
             }
         }
 
+        specifiers.push(OWN_CRATE.to_string());
         specifiers
     }
 
@@ -121,10 +139,26 @@ impl ImportExtractor for RustExtractor {
             // entry point. The walker emits one edge per use; the crate's
             // public surface is reachable from lib.rs via mod declarations,
             // so BFS will find downstream files via existing mod: edges.
-            return resolve_workspace_crate(crate_name, &self.ensure_index(project_root), project_root);
+            let src_dir = self.crate_src_dir(crate_name, project_root)?;
+            return resolve_crate_entry(&src_dir, project_root);
+        }
+        if specifier == OWN_CRATE {
+            let src_dir = integration_test_crate(importing_file)?.join("src");
+            return resolve_crate_entry(&src_dir, project_root);
         }
         None
     }
+}
+
+/// The crate directory of a Cargo integration test: the nearest ancestor
+/// `tests/` directory whose parent holds a `Cargo.toml`.
+fn integration_test_crate(importing_file: &Path) -> Option<PathBuf> {
+    importing_file
+        .ancestors()
+        .filter(|dir| dir.file_name().is_some_and(|n| n == "tests"))
+        .filter_map(Path::parent)
+        .find(|crate_dir| crate_dir.join("Cargo.toml").is_file())
+        .map(Path::to_path_buf)
 }
 
 /// Resolve `mod foo;` from `importing_file` to the corresponding source file.
@@ -159,16 +193,10 @@ fn resolve_mod(name: &str, importing_file: &Path, project_root: &Path) -> Option
     None
 }
 
-/// Resolve a cross-crate `use <crate>::...` to the crate's entry source file
-/// (lib.rs or main.rs). The full mod-tree of the crate is reachable from
-/// there via the existing mod-resolution edges, so BFS picks up downstream
-/// files for free.
-fn resolve_workspace_crate(
-    crate_name: &str,
-    index: &HashMap<String, PathBuf>,
-    project_root: &Path,
-) -> Option<PathBuf> {
-    let src_dir = index.get(crate_name)?;
+/// Resolve a crate's `src/` dir to its entry source file (lib.rs or
+/// main.rs). The entry file links to every module file through `mod`
+/// edges, so a change to any module reaches the crate's importers.
+fn resolve_crate_entry(src_dir: &Path, project_root: &Path) -> Option<PathBuf> {
     for entry_name in ["lib.rs", "main.rs"] {
         let entry = src_dir.join(entry_name);
         if entry.is_file() {
@@ -182,6 +210,22 @@ fn resolve_workspace_crate(
 /// Crate names are normalized to underscore form (Rust import-path convention).
 fn build_crate_index(project_root: &Path) -> HashMap<String, PathBuf> {
     let mut index = HashMap::new();
+    for (crate_root, contents) in cargo_manifests(project_root) {
+        if let Some(name) = parse_crate_name(&contents) {
+            // Library crate src/ is conventional. Skip workspace-only Cargo.toml
+            // files (which have [workspace] but no [package]/no name).
+            let src = crate_root.join("src");
+            if src.is_dir() {
+                index.insert(name.replace('-', "_"), src);
+            }
+        }
+    }
+    index
+}
+
+/// Each readable `Cargo.toml` under the project: its folder and its text.
+fn cargo_manifests(project_root: &Path) -> Vec<(PathBuf, String)> {
+    let mut manifests = Vec::new();
     for entry in WalkDir::new(project_root)
         .max_depth(8)
         .into_iter()
@@ -235,47 +279,42 @@ fn build_crate_index(project_root: &Path) -> HashMap<String, PathBuf> {
                 continue;
             }
         };
-        if let Some(name) = parse_crate_name(&contents) {
-            // Library crate src/ is conventional. Skip workspace-only Cargo.toml
-            // files (which have [workspace] but no [package]/no name).
-            let crate_root = match path.parent() {
-                Some(p) => p,
-                None => continue,
-            };
-            let src = crate_root.join("src");
-            if src.is_dir() {
-                index.insert(name.replace('-', "_"), src);
-            }
+        if let Some(crate_root) = path.parent() {
+            manifests.push((crate_root.to_path_buf(), contents));
         }
     }
-    index
+    manifests
 }
 
-/// Parse the `name = "..."` line from a `[package]` section of Cargo.toml.
-/// Tiny TOML reader — proper toml crate would be cleaner, but adding a dep
-/// just for this is overkill for a string-pluck.
+/// The name other crates import this crate by: `[lib] name`, else
+/// `[package] name` (the caller turns `-` into `_`).
+// shortcut: line-based reader that misses inline-table or dotted `lib.name` forms, move to the `toml` crate if a real workspace uses them
 fn parse_crate_name(toml: &str) -> Option<String> {
-    let mut in_package = false;
+    let mut section = "";
+    let (mut package, mut lib) = (None, None);
     for line in toml.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
-            in_package = trimmed == "[package]";
+            section = trimmed;
             continue;
         }
-        if !in_package {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("name") {
-            // name = "foo"
-            let value = rest.trim_start();
-            let value = value.strip_prefix('=')?.trim();
-            let value = value.trim_matches('"').trim_matches('\'');
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
+        let slot = match section {
+            "[package]" => &mut package,
+            "[lib]" => &mut lib,
+            _ => continue,
+        };
+        if slot.is_none() {
+            *slot = parse_name_value(trimmed);
         }
     }
-    None
+    lib.or(package)
+}
+
+/// The value of a `name = "foo"` line, or `None` for any other line.
+fn parse_name_value(line: &str) -> Option<String> {
+    let value = line.strip_prefix("name")?.trim_start().strip_prefix('=')?.trim();
+    let value = value.trim_matches('"').trim_matches('\'');
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// Strip Rust comments. Naive but matches the TS extractor's approach;
@@ -322,6 +361,140 @@ pub fn has_inline_tests(source: &str) -> bool {
         Regex::new(r"(?m)^\s*#\[cfg\(test\)\]").expect("inline-test cfg regex compiles")
     });
     re.is_match(source)
+}
+
+/// A crate's `Cargo.toml` as test selection reads it.
+#[derive(Debug, Clone, Default)]
+pub struct CrateManifest {
+    pub dir: PathBuf,
+    /// `[package] name`.
+    pub name: String,
+    /// Every dependency the crate names, in any `*dependencies` table, by package name.
+    pub deps: Vec<String>,
+    /// The `path` of each `[[test]]` target, relative to `dir`.
+    pub test_paths: Vec<String>,
+}
+
+/// Every crate (a `Cargo.toml` with a `[package]`) under `project_root`, skipping the folders
+/// [`build_crate_index`] skips.
+pub fn workspace_crates(project_root: &Path) -> Vec<CrateManifest> {
+    cargo_manifests(project_root)
+        .into_iter()
+        .filter_map(|(dir, text)| parse_manifest(dir, &text))
+        .collect()
+}
+
+/// Every test of the crate that holds `source_file` (relative to `project_root`), and of each
+/// crate in `crates` that depends on it, directly or through others: each `src/` file with
+/// inline tests, each `tests/*.rs`, each `tests/<dir>/main.rs` and each `[[test]]` path. A
+/// crate compiles as one unit, so a change anywhere in it can break any of them. Skips
+/// `target/` and nested crates. Empty when no `Cargo.toml` with a `[package]` holds the file.
+pub fn crate_tests(project_root: &Path, crates: &[CrateManifest], source_file: &str) -> Vec<String> {
+    let manifest = |dir: &Path| parse_manifest(dir.to_path_buf(), &fs::read_to_string(dir.join("Cargo.toml")).ok()?);
+    let Some(krate) = project_root
+        .join(source_file)
+        .parent()
+        .and_then(|p| p.ancestors().take_while(|d| d.starts_with(project_root)).find_map(manifest))
+    else {
+        return Vec::new();
+    };
+    let key = |name: &str| name.replace('-', "_");
+    let mut names = vec![key(&krate.name)];
+    let mut selected = vec![krate];
+    while let Some(dependant) = crates.iter().find(|c| {
+        !names.contains(&key(&c.name)) && c.deps.iter().any(|d| names.contains(&key(d)))
+    }) {
+        names.push(key(&dependant.name));
+        selected.push(dependant.clone());
+    }
+    let mut files: Vec<String> = selected
+        .iter()
+        .flat_map(own_tests)
+        .filter_map(|p| p.strip_prefix(project_root).ok().map(|p| p.to_string_lossy().replace('\\', "/")))
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// The test files of one crate, as absolute paths under its `dir`.
+fn own_tests(krate: &CrateManifest) -> Vec<PathBuf> {
+    let src = krate.dir.join("src");
+    let mut found: Vec<PathBuf> = WalkDir::new(&src)
+        .into_iter()
+        .filter_entry(|e| e.path() == src || !(e.file_name() == "target" || e.path().join("Cargo.toml").is_file()))
+        .flatten()
+        .map(walkdir::DirEntry::into_path)
+        .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+        .filter(|p| fs::read_to_string(p).is_ok_and(|s| has_inline_tests(&s)))
+        .collect();
+    for entry in fs::read_dir(krate.dir.join("tests")).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|e| e == "rs") {
+            found.push(path);
+        } else if path.join("main.rs").is_file() && !path.join("Cargo.toml").is_file() {
+            found.push(path.join("main.rs"));
+        }
+    }
+    found.extend(
+        krate
+            .test_paths
+            .iter()
+            .map(|p| krate.dir.join(p.trim_start_matches("./")))
+            .filter(|p| p.is_file()),
+    );
+    found
+}
+
+/// A crate's manifest from its text; `None` without a `[package] name`.
+// shortcut: line-based reader that misses multi-line inline tables and `package =` renames in `[dependencies.<name>]` tables, move to the `toml` crate if a real workspace uses them
+fn parse_manifest(dir: PathBuf, toml: &str) -> Option<CrateManifest> {
+    let mut section = "";
+    let mut krate = CrateManifest { dir, ..CrateManifest::default() };
+    for line in toml.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        if line.starts_with('[') {
+            section = line;
+            if let Some(dep) = dependency_table(section).and_then(|rest| rest.strip_prefix('.')) {
+                krate.deps.push(dep.trim_matches('"').to_string());
+            }
+            continue;
+        }
+        match section {
+            "[package]" if krate.name.is_empty() => krate.name = parse_name_value(line).unwrap_or_default(),
+            "[[test]]" => krate.test_paths.extend(parse_key_value(line, "path")),
+            s if dependency_table(s) == Some("") => {
+                let key = line.split(['=', '.']).next().unwrap_or("").trim().trim_matches('"');
+                let value = line.split_once('=').map_or("", |(_, v)| v);
+                let renamed = value.split(['{', ',']).find_map(|part| parse_key_value(part.trim_start(), "package"));
+                krate.deps.extend(renamed.or((!key.is_empty()).then(|| key.to_string())));
+            }
+            _ => {}
+        }
+    }
+    (!krate.name.is_empty()).then_some(krate)
+}
+
+/// For a `[dependencies]`-like header (`[dev-dependencies]`, `[target.'cfg(unix)'.dependencies]`),
+/// what follows the table name: `""`, or `.<name>` for a `[dependencies.<name>]` table.
+/// `None` for any other header, `[workspace.dependencies]` included.
+fn dependency_table(header: &str) -> Option<&str> {
+    let inner = header.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.starts_with("workspace") || inner.starts_with('[') {
+        return None;
+    }
+    ["build-dependencies", "dev-dependencies", "dependencies"].iter().find_map(|t| {
+        let at = inner.find(t)?;
+        let before = &inner[..at];
+        (before.is_empty() || before.ends_with('.')).then(|| &inner[at + t.len()..]).filter(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+/// The quoted value of `<key> = "…"` at the start of `line`.
+fn parse_key_value(line: &str, key: &str) -> Option<String> {
+    let value = line.strip_prefix(key)?.trim_start().strip_prefix('=')?.trim_start();
+    let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+    let value = value[1..].split(quote).next()?;
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 #[cfg(test)]
@@ -373,7 +546,7 @@ mod tests {
         "#;
         let extractor = RustExtractor::new();
         let imports = extractor.extract_imports(src);
-        assert_eq!(imports, vec!["use:real_crate".to_string()]);
+        assert_eq!(imports, vec!["use:real_crate".to_string(), OWN_CRATE.to_string()]);
     }
 
     #[test]
@@ -451,6 +624,131 @@ foo = "1.0"
 members = ["packages/*"]
         "#;
         assert_eq!(parse_crate_name(toml), None);
+    }
+
+    #[test]
+    fn parse_crate_name_prefers_lib_name() {
+        let toml = "[package]\nname = \"core-lib\"\n\n[lib]\nname = \"corelib\"\n";
+        assert_eq!(parse_crate_name(toml), Some("corelib".to_string()));
+    }
+
+    #[test]
+    fn extracts_inline_crate_paths() {
+        let src = "fn main() { println!(\"{}\", corelib::text::shout(\"x\")); let v = Vec::<u8>::new(); }";
+        let imports = RustExtractor::new().extract_imports(src);
+        assert!(imports.contains(&"use:corelib".to_string()), "got {:?}", imports);
+        assert!(!imports.iter().any(|s| s.contains("text") || s.contains("Vec")), "got {:?}", imports);
+    }
+
+    fn write(root: &Path, rel: &str, contents: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    /// `core` (package `core-lib`, lib `corelib`) ← `store` ← `cli`, the GAF-1073 shape.
+    #[test]
+    fn change_in_dependency_crate_selects_dependant_crates_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Cargo.toml", "[workspace]\nmembers = [\"crates/core\", \"crates/store\", \"crates/cli\"]\n");
+        write(root, "crates/core/Cargo.toml", "[package]\nname = \"core-lib\"\n\n[lib]\nname = \"corelib\"\n");
+        write(root, "crates/core/src/lib.rs", "pub mod parse;\n");
+        write(root, "crates/core/src/parse.rs", "pub fn parse_kv() {}\n");
+        write(
+            root,
+            "crates/store/Cargo.toml",
+            "[package]\nname = \"store\"\n\n[dependencies]\ncore-lib = { path = \"../core\" }\n",
+        );
+        write(
+            root,
+            "crates/store/src/lib.rs",
+            "use corelib::parse::parse_kv;\npub struct Store;\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn loads() {}\n}\n",
+        );
+        write(root, "crates/store/tests/store_it.rs", "use store::Store;\n#[test]\nfn loads() {}\n");
+        write(
+            root,
+            "crates/cli/Cargo.toml",
+            "[package]\nname = \"kvcli\"\n\n[dependencies]\ncore-lib = { path = \"../core\" }\nstore = { path = \"../store\" }\n",
+        );
+        write(root, "crates/cli/src/main.rs", "fn main() { let _ = store::Store; corelib::parse::parse_kv(); }\n");
+        write(root, "crates/cli/tests/cli_it.rs", "#[test]\nfn runs_binary() {}\n");
+
+        let affected = crate::affected::find_affected_tests_with_graph(
+            root,
+            &["crates/core/src/parse.rs".to_string()],
+        );
+        let files: Vec<&str> = affected.iter().map(|t| t.test_file.as_str()).collect();
+        assert!(files.contains(&"crates/store/tests/store_it.rs"), "got {:?}", files);
+        assert!(files.contains(&"crates/cli/tests/cli_it.rs"), "got {:?}", files);
+        assert!(files.contains(&"crates/store/src/lib.rs"), "inline tests of a dependant: got {:?}", files);
+    }
+
+    #[test]
+    fn change_in_a_crate_selects_every_test_of_that_crate_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let tested = "pub fn f() {}\n#[cfg(test)]\nmod tests {}\n";
+        write(root, "core/Cargo.toml", "[package]\nname = \"core\"\n");
+        write(root, "core/src/lib.rs", "pub mod deep;\n");
+        write(root, "core/src/deep/mod.rs", "pub mod a;\npub mod d;\n");
+        write(root, "core/src/deep/a.rs", "pub fn base() -> i64 { 1 }\n");
+        write(root, "core/src/deep/d.rs", tested);
+        write(root, "core/tests/it.rs", "#[test]\nfn it() {}\n");
+        write(root, "core/tests/suite/main.rs", "mod helpers;\n");
+        write(root, "core/tests/suite/helpers.rs", "pub fn h() {}\n");
+        write(root, "core/src/target/x.rs", tested);
+        write(root, "core/src/nested/Cargo.toml", "[package]\nname = \"nested\"\n");
+        write(root, "core/src/nested/src/lib.rs", tested);
+        write(root, "other/Cargo.toml", "[package]\nname = \"other\"\n");
+        write(root, "other/src/lib.rs", tested);
+
+        let crates = workspace_crates(root);
+        assert_eq!(
+            crate_tests(root, &crates, "core/src/deep/a.rs"),
+            ["core/src/deep/d.rs", "core/tests/it.rs", "core/tests/suite/main.rs"]
+        );
+        assert!(crate_tests(root, &crates, "no_crate/x.rs").is_empty());
+
+        let affected = crate::affected::find_affected_tests_with_graph(root, &["core/src/deep/a.rs".to_string()]);
+        let d = affected.iter().find(|t| t.test_file == "core/src/deep/d.rs").expect("d.rs selected");
+        assert!(d.signals.iter().any(|s| s.strategy == "rust_same_crate"), "got {:?}", d.signals);
+    }
+
+    /// GAF-1102: `it` tests at a `[[test]]` path and depends on `core-lib` by path; `app` through a
+    /// workspace dependency on `it`, which `core` alone does not reach through any import.
+    #[test]
+    fn a_change_selects_the_tests_of_every_crate_that_depends_on_it_and_its_test_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.dependencies]\nit-crate = { path = \"crates/it\" }\n");
+        write(root, "crates/core/Cargo.toml", "[package]\nname = \"core-lib\"\n");
+        write(root, "crates/core/src/math.rs", "pub fn add() {}\n");
+        write(root, "crates/it/Cargo.toml", "[package]\nname = \"it-crate\"\n[dependencies]\ncore-lib = { path = \"../core\" }\n[[test]]\nname = \"custom_checks\"\npath = \"checks/main.rs\"\n");
+        write(root, "crates/it/src/lib.rs", "pub fn double() {}\n");
+        write(root, "crates/it/checks/main.rs", "#[test] fn doubles() {}\n");
+        write(root, "crates/app/Cargo.toml", "[package]\nname = \"app\"\n\n[dev-dependencies.mine]\npackage = \"x\"\n\n[target.'cfg(unix)'.dependencies]\nit-crate.workspace = true\n");
+        write(root, "crates/app/tests/smoke.rs", "#[test] fn smoke() {}\n");
+        write(root, "crates/other/Cargo.toml", "[package]\nname = \"other\"\n[dependencies]\nserde = \"1\"\n");
+        write(root, "crates/other/tests/o.rs", "#[test] fn o() {}\n");
+
+        let crates = workspace_crates(root);
+        let all = ["crates/app/tests/smoke.rs", "crates/it/checks/main.rs"];
+        assert_eq!(crate_tests(root, &crates, "crates/core/src/math.rs"), all);
+        assert_eq!(crate_tests(root, &crates, "crates/it/src/extra.rs"), all);
+        assert_eq!(crate_tests(root, &crates, "crates/app/src/main.rs"), ["crates/app/tests/smoke.rs"]);
+    }
+
+    #[test]
+    fn dependency_tables_are_every_kind_and_target_but_not_the_workspace() {
+        assert_eq!(dependency_table("[dependencies]"), Some(""));
+        assert_eq!(dependency_table("[dev-dependencies.foo]"), Some(".foo"));
+        assert_eq!(dependency_table("[target.'cfg(unix)'.build-dependencies]"), Some(""));
+        assert_eq!(dependency_table("[workspace.dependencies]"), None);
+        assert_eq!(dependency_table("[package]"), None);
+        assert_eq!(dependency_table("[[test]]"), None);
+        let m = parse_manifest(PathBuf::new(), "[package]\nname = \"a\"\n[dependencies]\n# c = 1\nmine = { package = \"core-lib\", path = \"../c\" }\npackage-utils = \"1\"\nmy-package = \"1.2\"\nb = { path = \"../b\", package = \"real-b\" }\n").unwrap();
+        assert_eq!(m.deps, ["core-lib", "package-utils", "my-package", "real-b"]);
     }
 
     #[test]

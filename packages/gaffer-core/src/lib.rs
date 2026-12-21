@@ -13,7 +13,7 @@ pub mod sync;
 pub mod types;
 pub mod upload;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use db::Database;
@@ -29,11 +29,24 @@ impl GafferCore {
     /// Create a new GafferCore instance. Opens (or creates) the SQLite database at
     /// `{config.project_root}/.gaffer/data.db`.
     pub fn new(config: GafferConfig) -> Result<Self, GafferError> {
-        let db_path = PathBuf::from(&config.project_root)
-            .join(".gaffer")
-            .join("data.db");
+        let db_path = legacy_db_path(&config);
+        Self::open(config, &db_path)
+    }
 
-        let db = Database::open(&db_path)?;
+    /// Open (or create) the store at `db_path`. When this creates it and
+    /// `{config.project_root}/.gaffer/data.db` exists, that store's runs are copied in once.
+    pub fn open(config: GafferConfig, db_path: &Path) -> Result<Self, GafferError> {
+        let created = !db_path.exists();
+        let db = Database::open(db_path)?;
+
+        let legacy = legacy_db_path(&config);
+        if created && legacy != db_path && legacy.exists() {
+            match db.import_runs_from(&legacy) {
+                Ok(0) => {}
+                Ok(n) => eprintln!("[gaffer] Imported {} run(s) from {} into {}", n, legacy.display(), db_path.display()),
+                Err(e) => eprintln!("[gaffer] Warning: could not import runs from {}: {}", legacy.display(), e),
+            }
+        }
 
         Ok(GafferCore {
             db: Mutex::new(db),
@@ -108,6 +121,13 @@ impl GafferCore {
         Ok(())
     }
 
+    /// Mark a run as made with `--affected`: a subset of the suite, left out of the health trend.
+    pub fn mark_affected(&self, run_id: &str) -> Result<(), GafferError> {
+        let db = self.lock_db()?;
+        db.mark_run_affected(run_id)?;
+        Ok(())
+    }
+
     /// Record a single test result.
     pub fn record_test(&self, run_id: &str, test: &TestEvent) -> Result<(), GafferError> {
         let valid = [status::PASSED, status::FAILED, status::SKIPPED, status::TODO];
@@ -125,7 +145,8 @@ impl GafferCore {
     }
 
     /// Finalize a test run. Persists the summary, computes intelligence analytics,
-    /// runs cleanup on old data, and queues a cloud sync upload if a token is configured.
+    /// runs cleanup on old data, and queues a cloud sync upload if a token is configured
+    /// and the run read any tests or coverage.
     pub fn end_run(&self, run_id: &str, summary: &RunSummary) -> Result<RunReport, GafferError> {
         self.end_run_with_ci(run_id, summary, CiContext::default())
     }
@@ -145,6 +166,8 @@ impl GafferCore {
         // Queue cloud sync if token is configured
         if self.config.token.is_some() {
             match sync::build_ingest_payload(&db, run_id, summary, ci) {
+                // A run with no tests and no coverage stays local (GAF-1088).
+                Ok(payload) if summary.total == 0 && payload.coverage.is_none() => {}
                 Ok(payload) => {
                     match serde_json::to_string(&payload) {
                         Ok(payload_json) => {
@@ -288,7 +311,7 @@ impl GafferCore {
         let db = self.lock_db()?;
         let zero_test_runs_7d = db.count_zero_test_runs_since(&zero_test_window_start())?;
 
-        let Some((run_id, total, passed)) = db.get_latest_run_summary()? else {
+        let Some((run_id, executed, passed)) = db.get_latest_run_summary()? else {
             if db.get_latest_finished_run_id()?.is_none() {
                 return Err(GafferError::NotFound(
                     "No finished runs found. Run `gaffer test` first.".to_string(),
@@ -299,14 +322,15 @@ impl GafferCore {
             return Ok(health);
         };
 
-        // Get flaky count from historical data
         let history = db.get_historical_test_results(20)?;
-        let flaky_count = intel::flaky::detect_flaky_tests(&history).len() as u32;
+        let mut flaky = intel::flaky::detect_flaky_tests(&history);
+        mark_in_run(&db, &run_id, &mut flaky);
+        let flaky_count = flaky_in_run(&flaky);
 
         let previous_score = db.get_previous_health_score(&run_id)?;
 
         let mut health =
-            intel::health::calculate_health_score(total, passed, flaky_count, previous_score);
+            intel::health::calculate_health_score(executed, passed, flaky_count, previous_score);
         health.zero_test_runs_7d = zero_test_runs_7d;
         Ok(health)
     }
@@ -370,12 +394,14 @@ impl GafferCore {
     // -----------------------------------------------------------------------
 
     /// Compare the current run against the latest finished run on a baseline branch.
-    /// Returns None if no runs exist on the baseline branch.
+    /// New and pre-existing failures are the ones `classification` labels so, the labels
+    /// the rest of the summary shows (GAF-1094). Returns None if no runs exist on the baseline branch.
     pub fn compare_run(
         &self,
         current_run_id: &str,
         current_summary: &RunSummary,
         baseline_branch: &str,
+        classification: &ClassificationResult,
     ) -> Result<Option<ComparisonResult>, GafferError> {
         let db = self.lock_db()?;
 
@@ -386,42 +412,44 @@ impl GafferCore {
             None => return Ok(None),
         };
 
-        let current_statuses = db.get_test_statuses_for_run(current_run_id)?;
-        let baseline_statuses = db.get_test_statuses_for_run(&baseline_run_id)?;
+        let statuses = |run_id: &str| -> Result<std::collections::HashMap<TestKey, String>, GafferError> {
+            // Last insert wins (handles retries with duplicate names).
+            Ok(db.get_test_statuses_for_run(run_id)?.into_iter().map(|(file, name, s)| ((file, name), s)).collect())
+        };
+        let current_map = statuses(current_run_id)?;
+        let baseline_map = statuses(&baseline_run_id)?;
+        let baseline_flaky = branch_flaky(&db, baseline_branch);
 
-        let baseline_map: std::collections::HashMap<String, String> =
-            baseline_statuses.into_iter().map(|(_, name, s)| (name, s)).collect();
-        // Current map: last insert wins (handles retries with duplicate names)
-        let current_map: std::collections::HashMap<String, String> =
-            current_statuses.into_iter().map(|(_, name, s)| (name, s)).collect();
-
-        let mut new_failures = Vec::new();
-        let mut fixed = Vec::new();
-        let mut pre_existing_failures = Vec::new();
-
-        for (name, cur_status) in &current_map {
-            let cur_failed = cur_status == status::FAILED;
-            let baseline_failed = baseline_map
-                .get(name)
-                .map(|s| s == status::FAILED)
-                .unwrap_or(false);
-
-            if cur_failed && baseline_failed {
-                pre_existing_failures.push(name.clone());
-            } else if cur_failed {
-                new_failures.push(name.clone());
-            } else if !cur_failed && baseline_failed {
-                fixed.push(name.clone());
-            }
-        }
-
-        // Also check for tests that were in baseline but not in current and were failed
-        // (these are "fixed" by removal — but we skip them per plan: only track current tests)
-
-        // Sort for deterministic output
-        new_failures.sort();
-        fixed.sort();
-        pre_existing_failures.sort();
+        // Tests in the baseline but not in the current run are not "fixed": only current tests count.
+        // A pass of a test flaky on the baseline branch is not a fix either (GAF-1100).
+        let mut fixed_tests: Vec<TestKey> = current_map
+            .iter()
+            .filter(|(key, s)| *s != status::FAILED && baseline_map.get(*key).is_some_and(|b| b == status::FAILED))
+            .filter(|(key, _)| !baseline_flaky.contains_key(*key))
+            .map(|(key, _)| key.clone())
+            .collect();
+        fixed_tests.sort();
+        let labelled = |label: FailureClassification| -> Vec<TestKey> {
+            let mut tests: Vec<TestKey> = classification
+                .classified_failures
+                .iter()
+                .filter(|f| f.classification == label)
+                .map(|f| (f.file_path.clone().unwrap_or_default(), f.name.clone()))
+                .collect();
+            tests.sort();
+            tests.dedup();
+            tests
+        };
+        let names = |tests: &[TestKey]| {
+            let mut names: Vec<String> = tests.iter().map(|(_, name)| name.clone()).collect();
+            names.sort();
+            names.dedup();
+            names
+        };
+        let new_tests = labelled(FailureClassification::New);
+        let new_failures = names(&new_tests);
+        let pre_existing_failures = names(&labelled(FailureClassification::PreExisting));
+        let fixed = names(&fixed_tests);
 
         // Compute deltas
         let pass_rate = |s: &RunSummary| {
@@ -443,6 +471,8 @@ impl GafferCore {
             duration_delta: current_summary.duration - baseline_summary.duration,
             total_delta: current_summary.total - baseline_summary.total,
             coverage_delta,
+            new_tests,
+            fixed_tests,
         }))
     }
 
@@ -492,45 +522,38 @@ impl GafferCore {
             }
         };
 
-        // Tests are keyed by (file_path, name): the same name in two files is two tests.
-        type TestKey = (String, String);
+        let history = db.get_historical_test_results(20).unwrap_or_default();
+        let flaky_set = flaky_map(&history);
+        // Flaky on the baseline branch's own clean history: switching on the agent's branch is not enough.
+        let baseline_flaky = baseline_branch.map_or_else(Default::default, |branch| branch_flaky(&db, branch));
 
-        let flaky_set: std::collections::HashMap<TestKey, f64> = match db.get_historical_test_results(20) {
-            Ok(history) => {
-                intel::flaky::detect_flaky_tests(&history)
-                    .into_iter()
-                    .map(|f| ((f.file_path, f.test_name), f.flip_rate))
-                    .collect()
-            }
-            Err(_) => std::collections::HashMap::new(),
-        };
-
-        let baseline: Option<std::collections::HashMap<TestKey, String>> = baseline_branch.and_then(|branch| {
-            match db.get_latest_run_for_branch(branch, run_id) {
-                Ok(Some((baseline_run_id, _))) => {
-                    match db.get_test_statuses_for_run(&baseline_run_id) {
-                        Ok(statuses) => Some(statuses.into_iter().map(|(file, name, s)| ((file, name), s)).collect()),
-                        Err(_) => None,
-                    }
-                }
-                _ => None,
-            }
-        });
-
-        let classified = failures
+        // A test retried in this run counts by its last attempt, as `--compare` always did.
+        let last_status: std::collections::HashMap<TestKey, &str> = failures
+            .iter()
+            .map(|t| ((t.file_path.clone().unwrap_or_default(), t.name.clone()), t.status.as_str()))
+            .collect();
+        let failing: Vec<&TestEvent> = failures
             .iter()
             .filter(|t| t.status == status::FAILED)
+            .filter(|t| last_status.get(&(t.file_path.clone().unwrap_or_default(), t.name.clone())) == Some(&status::FAILED))
+            .collect();
+        let failed_on_baseline = baseline_branch.map_or_else(Default::default, |branch| {
+            let keys = failing.iter().map(|t| (t.file_path.clone().unwrap_or_default(), t.name.clone())).collect();
+            failed_on_baseline(&db, branch, run_id, keys)
+        });
+        let classified = failing
+            .into_iter()
             .map(|t| {
                 let key = (t.file_path.clone().unwrap_or_default(), t.name.clone());
-                // The baseline decides first: a test that passed there and fails now is
-                // this change's to explain, whatever its history.
-                let baseline_status = baseline.as_ref().and_then(|m| m.get(&key)).map(String::as_str);
-                let flip_rate = flaky_set.get(&key).copied();
-                let classification = match (baseline_status, flip_rate) {
-                    (Some(status::FAILED), _) => FailureClassification::PreExisting,
-                    (Some(status::PASSED), _) => FailureClassification::New,
-                    (_, Some(_)) => FailureClassification::Flaky,
-                    _ => FailureClassification::Unknown,
+                // Flaky on the baseline branch itself wins over the baseline's status (GAF-1094);
+                // otherwise a test that passed on the baseline, or that a whole-suite baseline run lacks, is this change's to explain (GAF-782).
+                let flip_rate = baseline_flaky.get(&key).or_else(|| flaky_set.get(&key)).copied();
+                let classification = match (failed_on_baseline.get(&key), flip_rate) {
+                    _ if baseline_flaky.contains_key(&key) => FailureClassification::Flaky,
+                    (Some(true), _) => FailureClassification::PreExisting,
+                    (Some(false), _) => FailureClassification::New,
+                    (None, Some(_)) => FailureClassification::Flaky,
+                    (None, None) => FailureClassification::Unknown,
                 };
                 let is_flaky = classification == FailureClassification::Flaky;
 
@@ -584,7 +607,14 @@ impl GafferCore {
         let report = sync_result.and_then(|s| s.reports.iter().find(|r| r.run_id == run_id));
         if let (Some(report), Some(token)) = (report, self.config.token.as_deref()) {
             let verdicts = sync::fetch_server_verdicts(token, self.config.api_url.as_deref(), report, &sync::verdict_poll_delays());
-            apply_server_verdicts(classification, &verdicts);
+            let tests = match self.lock_db().and_then(|db| Ok(db.get_test_executions_for_run(run_id)?)) {
+                Ok(tests) => tests,
+                Err(e) => {
+                    eprintln!("[gaffer] Warning: could not read this run's tests, so server labels may not match: {}", e);
+                    Vec::new()
+                }
+            };
+            apply_server_verdicts(classification, &sync::local_verdicts(verdicts, &tests));
         }
         let Ok(db) = self.lock_db() else { return };
         for f in &classification.classified_failures {
@@ -641,7 +671,8 @@ impl GafferCore {
             }
         };
 
-        let flaky_tests = intel::flaky::detect_flaky_tests(&history);
+        let mut flaky_tests = intel::flaky::detect_flaky_tests(&history);
+        mark_in_run(db, run_id, &mut flaky_tests);
 
         let failures = match db.get_failed_tests_for_run(run_id) {
             Ok(f) => f,
@@ -675,12 +706,12 @@ impl GafferCore {
         summary: &RunSummary,
         intelligence: &Option<TestIntelligence>,
     ) -> Option<HealthScore> {
-        let flaky_count = intelligence
-            .as_ref()
-            .map(|i| i.flaky_tests.len() as u32)
-            .unwrap_or(0);
+        let flaky_count = intelligence.as_ref().map_or(0, |i| flaky_in_run(&i.flaky_tests));
 
-        let previous_score = match db.get_previous_health_score(run_id) {
+        // A partial run (`--affected`, or far fewer tests than the runs before) has no trend against whole runs.
+        let previous_score = match db.is_run_whole(run_id).and_then(|whole| {
+            if whole { db.get_previous_health_score(run_id) } else { Ok(None) }
+        }) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[gaffer] Warning: failed to query previous health: {}", e);
@@ -696,7 +727,7 @@ impl GafferCore {
             });
 
         let mut health = intel::health::calculate_health_score(
-            summary.total,
+            summary.passed + summary.failed,
             summary.passed,
             flaky_count,
             previous_score,
@@ -728,6 +759,88 @@ impl GafferCore {
                 - pct(baseline_cov.functions.covered, baseline_cov.functions.total),
         })
     }
+}
+
+/// Tests are keyed by (file_path, name): the same name in two files is two tests.
+type TestKey = (String, String);
+
+fn flaky_map(history: &[db::HistoricalTest]) -> std::collections::HashMap<TestKey, f64> {
+    intel::flaky::detect_flaky_tests(history)
+        .into_iter()
+        .map(|f| ((f.file_path, f.test_name), f.flip_rate))
+        .collect()
+}
+
+/// Tests flaky in `branch`'s own last 20 runs, so runs on other branches cannot push them out (GAF-1100).
+fn branch_flaky(db: &db::Database, branch: &str) -> std::collections::HashMap<TestKey, f64> {
+    flaky_map(&db.get_branch_test_results(branch, 20).unwrap_or_default())
+}
+
+/// For each of `keys`, whether it failed on `branch`: walking back from the newest baseline run,
+/// the first run that passed or failed it decides, and a whole-suite run that lacks it means it
+/// did not fail there (GAF-1100). A partial run that lacks it says nothing, so the walk goes on.
+/// Keys no run decides are left out.
+fn failed_on_baseline(db: &db::Database, branch: &str, run_id: &str, mut keys: std::collections::HashSet<TestKey>) -> std::collections::HashMap<TestKey, bool> {
+    let mut decided = std::collections::HashMap::new();
+    for (baseline, whole) in db.get_baseline_runs(branch, run_id, 20).unwrap_or_default() {
+        if keys.is_empty() {
+            break;
+        }
+        let Ok(statuses) = db.get_test_statuses_for_run(&baseline) else { break };
+        let ran: std::collections::HashMap<TestKey, String> = statuses.into_iter().map(|(file, name, s)| ((file, name), s)).collect();
+        keys.retain(|key| {
+            let failed = match ran.get(key).or_else(|| under_old_name(&ran, key)).map(String::as_str) {
+                Some(s @ (status::PASSED | status::FAILED)) => s == status::FAILED,
+                None if whole => false,
+                _ => return true,
+            };
+            decided.insert(key.clone(), failed);
+            false
+        });
+    }
+    decided
+}
+
+/// The status of `key` stored under an older name, so an old failure is not New on the first run
+/// after an upgrade: with an extra `<folder> > ` in front, as CLIs between GAF-1103 and GAF-1104
+/// stored a nextest test run from a crate's folder (`core > core > tests::adds`), or without the
+/// `<folder> > ` or `<package>.` gaffer now puts in front of a Gradle project's test or a pytest
+/// module run inside its package (GAF-1106).
+fn under_old_name<'a>(ran: &'a std::collections::HashMap<TestKey, String>, (file, name): &TestKey) -> Option<&'a String> {
+    let prefixed = |long: &str, short: &str| {
+        long.strip_suffix(short).is_some_and(|p| {
+            p.strip_suffix(" > ").is_some_and(|folder| !folder.is_empty() && !folder.contains(" > ")) || (p.len() > 1 && p.ends_with('.') && !p.contains(" > "))
+        })
+    };
+    ran.iter().find(|((f, n), _)| f == file && (prefixed(n, name) || prefixed(name, n))).map(|(_, s)| s)
+}
+
+/// Set `in_run` on each flaky test: whether this run passed or failed it (GAF-1100).
+fn mark_in_run(db: &db::Database, run_id: &str, flaky: &mut [FlakyTestResult]) {
+    let ran: std::collections::HashSet<TestKey> = match db.get_test_statuses_for_run(run_id) {
+        Ok(statuses) => statuses
+            .into_iter()
+            .filter(|(_, _, s)| s == status::PASSED || s == status::FAILED)
+            .map(|(file, name, _)| (file, name))
+            .collect(),
+        Err(e) => {
+            eprintln!("[gaffer] Warning: failed to read this run's tests for flaky detection: {}", e);
+            return;
+        }
+    };
+    for f in flaky {
+        f.in_run = Some(ran.contains(&(f.file_path.clone(), f.test_name.clone())));
+    }
+}
+
+/// How many of `flaky` this run passed or failed: the health score's flaky share is of this
+/// run's tests, so a run of one package is not charged for another's flaky tests (GAF-1094).
+fn flaky_in_run(flaky: &[FlakyTestResult]) -> u32 {
+    flaky.iter().filter(|f| f.in_run == Some(true)).count() as u32
+}
+
+fn legacy_db_path(config: &GafferConfig) -> PathBuf {
+    PathBuf::from(&config.project_root).join(".gaffer").join("data.db")
 }
 
 /// A `Running` run older than this was left by a killed process: no signal crate is
@@ -808,7 +921,7 @@ mod tests {
         let project_root = dir.path().to_string_lossy().to_string();
         let core = GafferCore::new(GafferConfig { token: Some("gfr_test".to_string()), api_url: None, project_root }).unwrap();
         let run_id = core.start_run(default_metadata()).unwrap();
-        let summary = RunSummary { total: 0, passed: 0, failed: 0, skipped: 0, duration: 0.0 };
+        let summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 0.0 };
         let ci = CiContext { pr_number: Some(7), ci_run_id: Some("123".to_string()), ci_run_attempt: None, ci_job_key: None, shard: Some("1/2".to_string()) };
         core.end_run_with_ci(&run_id, &summary, ci).unwrap();
         drop(core);
@@ -821,6 +934,28 @@ mod tests {
         assert_eq!(payload["ciRunId"], "123");
         assert_eq!(payload["shard"], "1/2");
         assert!(payload.get("ciRunAttempt").is_none());
+    }
+
+    /// GAF-1088: a run where gaffer read no tests stays local; one with tests is queued.
+    #[test]
+    fn a_run_with_no_tests_is_not_queued_for_upload() {
+        let dir = TempDir::new().unwrap();
+        let project_root = dir.path().to_string_lossy().to_string();
+        let core = GafferCore::new(GafferConfig { token: Some("gfr_test".to_string()), api_url: None, project_root }).unwrap();
+        let empty = core.start_run(default_metadata()).unwrap();
+        core.end_run(&empty, &RunSummary { total: 0, passed: 0, failed: 0, skipped: 0, duration: 0.0 }).unwrap();
+        let pending = core.lock_db().unwrap().get_pending_uploads(sync::MAX_ATTEMPTS).unwrap();
+        assert!(pending.is_empty());
+        assert_eq!(core.query_runs(10).unwrap()[0].id, empty);
+
+        let (with_tests, _) = classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        let pending = core.lock_db().unwrap().get_pending_uploads(sync::MAX_ATTEMPTS).unwrap();
+        assert_eq!(pending.iter().map(|p| p.run_id.as_str()).collect::<Vec<_>>(), [with_tests.as_str()]);
+
+        let coverage_only = core.start_run(default_metadata()).unwrap();
+        core.record_coverage(&coverage_only, "SF:src/a.ts\nDA:1,1\nend_of_record\n", "lcov.info").unwrap();
+        core.end_run(&coverage_only, &RunSummary { total: 0, passed: 0, failed: 0, skipped: 0, duration: 0.0 }).unwrap();
+        assert_eq!(core.lock_db().unwrap().get_pending_uploads(sync::MAX_ATTEMPTS).unwrap().len(), 2);
     }
 
     #[test]
@@ -852,6 +987,8 @@ mod tests {
                 suite: None,
                 line: None,
                 variant: None,
+                package: None,
+                error_stack: None,
             },
         )
         .unwrap();
@@ -869,6 +1006,8 @@ mod tests {
                 suite: None,
                 line: None,
                 variant: None,
+                package: None,
+                error_stack: None,
             },
         )
         .unwrap();
@@ -905,6 +1044,71 @@ mod tests {
 
         assert!(gaffer_dir.exists());
         assert!(db_path.exists());
+    }
+
+    #[test]
+    fn a_new_store_imports_the_project_store_once() {
+        let project = TempDir::new().unwrap();
+        let shared = TempDir::new().unwrap();
+        let shared_db = shared.path().join("gaffer").join("data.db");
+        let config = || GafferConfig {
+            token: Some("gfr_test".to_string()),
+            api_url: None,
+            project_root: project.path().to_string_lossy().to_string(),
+        };
+
+        let legacy = GafferCore::new(config()).unwrap();
+        let (run_id, _) = classify_run(&legacy, "main", "c1", false, &[("a.ts", "t", status::FAILED)]);
+        drop(legacy);
+
+        let core = GafferCore::open(config(), &shared_db).unwrap();
+        assert_eq!(core.query_runs(10).unwrap()[0].id, run_id);
+        assert_eq!(core.query_failures("t", 10).unwrap().len(), 1);
+        assert_eq!(core.lock_db().unwrap().get_pending_uploads(sync::MAX_ATTEMPTS).unwrap()[0].run_id, run_id);
+        drop(core);
+
+        // A run added to the old store later is not imported: the shared store already exists.
+        classify_run(&GafferCore::new(config()).unwrap(), "main", "c2", false, &[("a.ts", "t", status::PASSED)]);
+        let core = GafferCore::open(config(), &shared_db).unwrap();
+        assert_eq!(core.query_runs(10).unwrap().len(), 1);
+        assert_eq!(core.lock_db().unwrap().get_pending_uploads(sync::MAX_ATTEMPTS).unwrap().len(), 1);
+        assert!(project.path().join(".gaffer/data.db").exists());
+    }
+
+    #[test]
+    fn import_copies_nothing_the_second_time() {
+        let project = TempDir::new().unwrap();
+        let config = GafferConfig { token: None, api_url: None, project_root: project.path().to_string_lossy().to_string() };
+        let legacy = GafferCore::new(config).unwrap();
+        classify_run(&legacy, "main", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        drop(legacy);
+
+        let shared = Database::open(&project.path().join("shared.db")).unwrap();
+        let legacy_path = project.path().join(".gaffer/data.db");
+        assert_eq!(shared.import_runs_from(&legacy_path).unwrap(), 1);
+        assert_eq!(shared.import_runs_from(&legacy_path).unwrap(), 0);
+        assert_eq!(shared.get_recent_runs(10).unwrap().len(), 1);
+    }
+
+    /// GAF-1058: one store holds every branch's runs. Flaky detection keys on the clean
+    /// commit, `--compare` and `--fail-on new` on the baseline branch, so branches do not mix.
+    #[test]
+    fn runs_from_two_branches_in_one_store_do_not_mix() {
+        let (core, _dir) = test_core();
+        // Interleaved: main passes on its commit, the branch fails on its own.
+        for _ in 0..3 {
+            classify_run(&core, "main", "m1", false, &[("a.ts", "t", status::PASSED)]);
+            classify_run(&core, "feat", "f1", false, &[("a.ts", "t", status::FAILED)]);
+        }
+        assert!(core.query_flaky().unwrap().is_empty());
+
+        let (run_id, events) = classify_run(&core, "feat", "f1", false, &[("a.ts", "t", status::FAILED)]);
+        let summary = RunSummary { total: 1, passed: 0, failed: 1, skipped: 0, duration: 10.0 };
+        let comparison = compare(&core, &run_id, &summary, "main").unwrap();
+        assert_eq!(comparison.new_failures, vec!["t"]);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result), vec![(Some("a.ts".to_string()), FailureClassification::New)]);
     }
 
     #[test]
@@ -949,6 +1153,8 @@ mod tests {
                 suite: None,
                 line: None,
                 variant: None,
+                package: None,
+                error_stack: None,
             },
         )
         .unwrap();
@@ -1001,6 +1207,41 @@ mod tests {
     }
 
     #[test]
+    fn skipped_tests_do_not_lower_health() {
+        let (core, _dir) = test_core();
+        let run = core.start_run(default_metadata()).unwrap();
+        let summary = RunSummary { total: 2, passed: 1, failed: 0, skipped: 1, duration: 10.0 };
+        assert_eq!(core.end_run(&run, &summary).unwrap().health.unwrap().score, Some(95.0));
+
+        let next = core.start_run(default_metadata()).unwrap();
+        let all_passed = RunSummary { total: 2, passed: 2, failed: 0, skipped: 0, duration: 10.0 };
+        assert_eq!(core.end_run(&next, &all_passed).unwrap().health.unwrap().trend, "stable");
+    }
+
+    #[test]
+    fn affected_runs_do_not_move_the_health_trend() {
+        let (core, _dir) = test_core();
+        let full = RunSummary { total: 10, passed: 10, failed: 0, skipped: 0, duration: 10.0 };
+        let first = core.start_run(default_metadata()).unwrap();
+        core.end_run(&first, &full).unwrap();
+
+        let partial = core.start_run(default_metadata()).unwrap();
+        core.mark_affected(&partial).unwrap();
+        let partial_summary = RunSummary { total: 4, passed: 1, failed: 3, skipped: 0, duration: 10.0 };
+        let partial_health = core.end_run(&partial, &partial_summary).unwrap().health.unwrap();
+        // GAF-1094: a subset of the suite has no trend against full runs.
+        assert_eq!((partial_health.trend.as_str(), partial_health.previous_score), ("stable", None));
+
+        let queried = core.query_health().unwrap();
+        assert_eq!((queried.score, queried.trend.as_str()), (Some(95.0), "stable"));
+
+        let last = core.start_run(default_metadata()).unwrap();
+        let health = core.end_run(&last, &full).unwrap().health.unwrap();
+        assert_eq!(health.trend, "stable");
+        assert_eq!(health.score, Some(95.0));
+    }
+
+    #[test]
     fn end_run_detects_flaky_tests_across_runs() {
         let (core, _dir) = test_core();
 
@@ -1027,6 +1268,8 @@ mod tests {
                     suite: None,
                     line: None,
                     variant: None,
+                    package: None,
+                    error_stack: None,
                 },
             )
             .unwrap();
@@ -1044,6 +1287,8 @@ mod tests {
                     suite: None,
                     line: None,
                     variant: None,
+                    package: None,
+                    error_stack: None,
                 },
             )
             .unwrap();
@@ -1085,6 +1330,8 @@ mod tests {
                         suite: None,
                         line: None,
                         variant: None,
+                        package: None,
+                        error_stack: None,
                     },
                 )
                 .unwrap();
@@ -1121,6 +1368,8 @@ mod tests {
                 suite: None,
                 line: None,
                 variant: None,
+                package: None,
+                error_stack: None,
             },
         )
         .unwrap();
@@ -1193,6 +1442,8 @@ mod tests {
                     suite: None,
                     line: None,
                     variant: None,
+                    package: None,
+                    error_stack: None,
                 },
             )
             .unwrap();
@@ -1280,6 +1531,18 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// Helper to create a finished run on a specific branch with multiple tests.
+    /// `compare_run` as `gaffer test` calls it: with the run's failures labelled first.
+    fn compare(core: &GafferCore, run_id: &str, summary: &RunSummary, branch: &str) -> Option<ComparisonResult> {
+        let events: Vec<TestEvent> = core.lock_db().unwrap().get_test_statuses_for_run(run_id).unwrap().into_iter()
+            .map(|(file, name, status)| TestEvent {
+                name, status, duration: 0.0, file_path: Some(file), error: None, retry_count: None,
+                flaky: None, suite: None, line: None, variant: None, package: None, error_stack: None,
+            })
+            .collect();
+        let classification = core.classify_failures(run_id, Some(branch), &events);
+        core.compare_run(run_id, summary, branch, &classification).unwrap()
+    }
+
     fn create_run_on_branch(
         core: &GafferCore,
         branch: &str,
@@ -1316,6 +1579,8 @@ mod tests {
                     suite: None,
                     line: None,
                     variant: None,
+                    package: None,
+                    error_stack: None,
                 },
             )
             .unwrap();
@@ -1348,7 +1613,7 @@ mod tests {
         );
 
         let summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 100.0 };
-        let result = core.compare_run(&run_id, &summary, "main").unwrap();
+        let result = compare(&core, &run_id, &summary, "main");
         assert!(result.is_none());
     }
 
@@ -1376,7 +1641,7 @@ mod tests {
         );
 
         let summary = RunSummary { total: 2, passed: 1, failed: 1, skipped: 0, duration: 200.0 };
-        let result = core.compare_run(&run_id, &summary, "main").unwrap().unwrap();
+        let result = compare(&core, &run_id, &summary, "main").unwrap();
 
         assert_eq!(result.new_failures, vec!["test_a"]);
         assert!(result.fixed.is_empty());
@@ -1401,7 +1666,7 @@ mod tests {
         );
 
         let summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 100.0 };
-        let result = core.compare_run(&run_id, &summary, "main").unwrap().unwrap();
+        let result = compare(&core, &run_id, &summary, "main").unwrap();
 
         assert!(result.new_failures.is_empty());
         assert_eq!(result.fixed, vec!["test_a"]);
@@ -1426,7 +1691,7 @@ mod tests {
         );
 
         let summary = RunSummary { total: 1, passed: 0, failed: 1, skipped: 0, duration: 100.0 };
-        let result = core.compare_run(&run_id, &summary, "main").unwrap().unwrap();
+        let result = compare(&core, &run_id, &summary, "main").unwrap();
 
         assert!(result.new_failures.is_empty());
         assert!(result.fixed.is_empty());
@@ -1475,7 +1740,7 @@ mod tests {
         );
 
         let summary = RunSummary { total: 12, passed: 11, failed: 1, skipped: 0, duration: 1500.0 };
-        let result = core.compare_run(&run_id, &summary, "main").unwrap().unwrap();
+        let result = compare(&core, &run_id, &summary, "main").unwrap();
 
         // Pass rate: current 11/12 = 91.67%, baseline 8/10 = 80% → delta = +11.67
         assert!((result.pass_rate_delta - 11.67).abs() < 0.1);
@@ -1503,7 +1768,7 @@ mod tests {
         );
 
         let summary = RunSummary { total: 1, passed: 0, failed: 1, skipped: 0, duration: 100.0 };
-        let result = core.compare_run(&run_id, &summary, "main").unwrap().unwrap();
+        let result = compare(&core, &run_id, &summary, "main").unwrap();
 
         assert_eq!(result.new_failures, vec!["test_a"]);
     }
@@ -1525,7 +1790,7 @@ mod tests {
         );
 
         let summary = RunSummary { total: 2, passed: 1, failed: 1, skipped: 0, duration: 200.0 };
-        let result = core.compare_run(&run_id, &summary, "main").unwrap().unwrap();
+        let result = compare(&core, &run_id, &summary, "main").unwrap();
 
         assert_eq!(result.new_failures, vec!["test_b"]);
         assert!(result.fixed.is_empty());
@@ -1553,7 +1818,7 @@ mod tests {
         );
 
         let summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 100.0 };
-        let result = core.compare_run(&run_id, &summary, "main").unwrap().unwrap();
+        let result = compare(&core, &run_id, &summary, "main").unwrap();
 
         // test_a was failing on baseline but removed — should NOT appear in fixed
         assert!(result.new_failures.is_empty());
@@ -1577,7 +1842,7 @@ mod tests {
         );
 
         let summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 100.0 };
-        let result = core.compare_run(&run_id, &summary, "main").unwrap().unwrap();
+        let result = compare(&core, &run_id, &summary, "main").unwrap();
 
         assert_eq!(result.baseline_branch, "main");
         assert_eq!(result.baseline_run_id, baseline_run_id);
@@ -1597,7 +1862,7 @@ mod tests {
         );
 
         let summary = RunSummary { total: 1, passed: 0, failed: 0, skipped: 1, duration: 0.0 };
-        let result = core.compare_run(&run_id, &summary, "main").unwrap().unwrap();
+        let result = compare(&core, &run_id, &summary, "main").unwrap();
 
         // Skipped is not failed — should not appear in any failure bucket
         assert!(result.new_failures.is_empty());
@@ -1631,6 +1896,8 @@ mod tests {
             suite: None,
             line: None,
             variant: None,
+            package: None,
+            error_stack: None,
         }).unwrap();
         // Retry: passed
         core.record_test(&run_id, &TestEvent {
@@ -1644,11 +1911,13 @@ mod tests {
             suite: None,
             line: None,
             variant: None,
+            package: None,
+            error_stack: None,
         }).unwrap();
         let run_summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 150.0 };
         core.end_run(&run_id, &run_summary).unwrap();
 
-        let result = core.compare_run(&run_id, &run_summary, "main").unwrap().unwrap();
+        let result = compare(&core, &run_id, &run_summary, "main").unwrap();
 
         // Last status is PASSED — should not be a new failure
         assert!(result.new_failures.is_empty());
@@ -1688,6 +1957,8 @@ mod tests {
                 suite: None,
                 line: None,
                 variant: None,
+                package: None,
+                error_stack: None,
             })
             .collect();
         for e in &events {
@@ -1726,7 +1997,7 @@ mod tests {
             dashboard_urls: Vec::new(),
             unmarked: 0,
             rate_limited: 0,
-            reports: vec![SyncedReport { run_id: run_id.into(), project_id: "prj_1".into(), report_id: "rpt_1".into() }],
+            reports: vec![SyncedReport { run_id: run_id.into(), project_id: "prj_1".into(), project_name: None, report_id: "rpt_1".into() }],
         }
     }
 
@@ -1873,9 +2144,101 @@ mod tests {
     }
 
     #[test]
-    fn classify_test_missing_from_baseline_is_unknown() {
+    fn classify_rerun_of_a_dirty_failure_stays_new() {
+        // GAF-1078: the first dirty run is not the baseline of the second.
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        classify_run(&core, "main", "c1", true, &[("a.ts", "t", status::FAILED)]);
+        let (run_id, events) = classify_run(&core, "main", "c1", true, &[("a.ts", "t", status::FAILED)]);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result), vec![(Some("a.ts".to_string()), FailureClassification::New)]);
+    }
+
+    #[test]
+    fn classify_failure_recorded_on_main_at_the_same_commit_is_pre_existing() {
+        // GAF-1078: a branch whose HEAD is still main's commit.
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c0", false, &[("a.ts", "t", status::PASSED)]);
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::FAILED)]);
+        let (run_id, events) = classify_run(&core, "feat", "c1", false, &[("a.ts", "t", status::FAILED)]);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result), vec![(Some("a.ts".to_string()), FailureClassification::PreExisting)]);
+    }
+
+    #[test]
+    fn classify_test_flaky_on_main_is_flaky_even_when_the_baseline_passed() {
+        // GAF-1078: flaky on main's clean history, so not this change's to explain.
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::FAILED)]);
+        classify_run(&core, "main", "c2", false, &[("a.ts", "t", status::PASSED)]);
+        let (run_id, events) = classify_run(&core, "feat", "c3", true, &[("a.ts", "t", status::FAILED)]);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result), vec![(Some("a.ts".to_string()), FailureClassification::Flaky)]);
+    }
+
+    #[test]
+    fn classify_test_flaky_only_on_a_branch_is_new_when_the_baseline_passed() {
+        // GAF-782: switching on the agent's own branch does not excuse a regression.
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c0", false, &[("a.ts", "t", status::PASSED)]);
+        classify_run(&core, "feat", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        let (run_id, events) = classify_run(&core, "feat", "c1", false, &[("a.ts", "t", status::FAILED)]);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result), vec![(Some("a.ts".to_string()), FailureClassification::New)]);
+    }
+
+    /// GAF-1104: main's last run stored the test under a doubled folder prefix; its failure is still old.
+    #[test]
+    fn classify_failure_stored_on_main_with_a_folder_prefix_is_pre_existing() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &[("a.ts", "core > core > tests::adds", status::FAILED)]);
+        let (run_id, events) = classify_run(&core, "feat", "c2", true, &[("a.ts", "core > tests::adds", status::FAILED)]);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result), vec![(Some("a.ts".to_string()), FailureClassification::PreExisting)]);
+    }
+
+    /// GAF-1106: main stored a Gradle test without its project and a pytest module from inside its
+    /// package; both failures are still old under the new names, and a test only named alike is not.
+    #[test]
+    fn classify_failure_stored_on_main_without_the_new_prefix_is_pre_existing() {
+        let (core, _dir) = test_core();
+        let old = [("Calc.java", "p.CalcTest > adds()", status::FAILED), ("alpha/tests/test_x.py", "tests.test_x > test_a", status::FAILED), ("b.py", "adds", status::FAILED)];
+        classify_run(&core, "main", "c1", false, &old);
+        let new = [("Calc.java", "alpha > p.CalcTest > adds()", status::FAILED), ("alpha/tests/test_x.py", "alpha.tests.test_x > test_a", status::FAILED), ("b.py", "x > y > adds", status::FAILED)];
+        let (run_id, events) = classify_run(&core, "feat", "c2", true, &new);
+
+        let mut result = labels(&core.classify_failures(&run_id, Some("main"), &events));
+        result.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(result, vec![
+            (Some("Calc.java".to_string()), FailureClassification::PreExisting),
+            (Some("alpha/tests/test_x.py".to_string()), FailureClassification::PreExisting),
+            (Some("b.py".to_string()), FailureClassification::New),
+        ]);
+    }
+
+    /// GAF-1094: a test added on the branch that fails is the branch's to explain.
+    #[test]
+    fn classify_test_missing_from_a_full_baseline_is_new() {
         let (core, _dir) = test_core();
         classify_run(&core, "main", "base", false, &[("a.ts", "other", status::PASSED)]);
+        let (run_id, events) = classify_run(&core, "feat", "c1", true, &[("a.ts", "t", status::FAILED)]);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result), vec![(Some("a.ts".to_string()), FailureClassification::New)]);
+    }
+
+    /// An `--affected` baseline ran part of the suite: a test missing from it says nothing.
+    #[test]
+    fn classify_test_missing_from_an_affected_baseline_is_unknown() {
+        let (core, _dir) = test_core();
+        let (base, _) = classify_run(&core, "main", "base", false, &[("a.ts", "other", status::PASSED)]);
+        core.mark_affected(&base).unwrap();
         let (run_id, events) = classify_run(&core, "feat", "c1", true, &[("a.ts", "t", status::FAILED)]);
 
         let result = core.classify_failures(&run_id, Some("main"), &events);
@@ -1916,5 +2279,174 @@ mod tests {
                 (Some("b.ts".to_string()), FailureClassification::PreExisting),
             ]
         );
+    }
+
+    /// GAF-1094 AC1: on the default branch, runs of the current commit are the same code.
+    #[test]
+    fn classify_committed_failure_on_main_stays_new_on_rerun() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c0", false, &[("a.ts", "t", status::PASSED)]);
+        let (first, events) = classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::FAILED)]);
+        assert_eq!(labels(&core.classify_failures(&first, Some("main"), &events))[0].1, FailureClassification::New);
+
+        let (rerun, events) = classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::FAILED)]);
+        assert_eq!(labels(&core.classify_failures(&rerun, Some("main"), &events))[0].1, FailureClassification::New);
+    }
+
+    /// GAF-1094 AC2: `gaffer test -- true` between runs reads no tests and is no baseline.
+    #[test]
+    fn classify_skips_a_run_that_read_no_tests_as_baseline() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        classify_run(&core, "main", "c1", false, &[]);
+        let (run_id, events) = classify_run(&core, "main", "c1", true, &[("a.ts", "t", status::FAILED)]);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result), vec![(Some("a.ts".to_string()), FailureClassification::New)]);
+    }
+
+    /// GAF-1094 AC3: flaky on main wins over a failed baseline.
+    #[test]
+    fn classify_test_flaky_on_main_is_flaky_when_the_baseline_failed() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::FAILED)]);
+        classify_run(&core, "main", "c2", false, &[("a.ts", "t", status::FAILED)]);
+        let (run_id, events) = classify_run(&core, "feat", "c3", true, &[("a.ts", "t", status::FAILED)]);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result), vec![(Some("a.ts".to_string()), FailureClassification::Flaky)]);
+    }
+
+    /// GAF-1094 AC3: `--compare` lists as NEW only what the failure labels call New.
+    #[test]
+    fn compare_does_not_list_a_test_flaky_on_main_as_new() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::FAILED)]);
+        classify_run(&core, "main", "c2", false, &[("a.ts", "t", status::PASSED)]);
+        let (run_id, events) = classify_run(&core, "feat", "c3", true, &[("a.ts", "t", status::FAILED)]);
+        let classification = core.classify_failures(&run_id, Some("main"), &events);
+        let summary = RunSummary { total: 1, passed: 0, failed: 1, skipped: 0, duration: 10.0 };
+
+        let comparison = core.compare_run(&run_id, &summary, "main", &classification).unwrap().unwrap();
+        assert_eq!(labels(&classification)[0].1, FailureClassification::Flaky);
+        assert!(comparison.new_failures.is_empty());
+    }
+
+    fn run_one_passing_test(core: &GafferCore, file: &str, name: &str, affected: bool) -> HealthScore {
+        let run_id = core.start_run(RunMetadata { branch: Some("main".into()), commit: Some("c1".into()), dirty: Some(false), ..default_metadata() }).unwrap();
+        let event = TestEvent { name: name.into(), status: status::PASSED.into(), duration: 1.0, file_path: Some(file.into()), error: None, retry_count: None, flaky: None, suite: None, line: None, variant: None, package: None, error_stack: None };
+        core.record_test(&run_id, &event).unwrap();
+        if affected {
+            core.mark_affected(&run_id).unwrap();
+        }
+        core.end_run(&run_id, &RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 1.0 }).unwrap().health.unwrap()
+    }
+
+    /// GAF-1094 AC5: a run of one package is not charged for another package's flaky test,
+    /// and an `--affected` run shows no trend.
+    #[test]
+    fn health_counts_only_flaky_tests_in_this_run() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &[("a/x.ts", "t", status::PASSED), ("b/y.ts", "u", status::PASSED)]);
+        classify_run(&core, "main", "c1", false, &[("a/x.ts", "t", status::FAILED), ("b/y.ts", "u", status::PASSED)]);
+        let before = core.query_health().unwrap().score;
+
+        let affected = run_one_passing_test(&core, "b/y.ts", "u", true);
+        assert_eq!((affected.score, affected.previous_score), (Some(95.0), None));
+        assert_eq!(core.query_health().unwrap().score, before);
+
+        // GAF-1100 AC3: one test of a two-test suite is a partial run, so it shows no trend
+        // and does not replace the project's score.
+        let plain = run_one_passing_test(&core, "b/y.ts", "u", false);
+        assert_eq!((plain.score, plain.previous_score), (affected.score, None));
+        assert_eq!(core.query_health().unwrap().score, before);
+    }
+
+    const TINY2: &[(&str, &str, &str)] = &[("tests/test_lib.py", "test_add", status::PASSED), ("tests/test_lib.py", "test_add_bad", status::FAILED)];
+
+    /// GAF-1100 AC1: a single-test run on main is no baseline for the tests it left out.
+    #[test]
+    fn classify_test_missing_from_a_partial_baseline_uses_an_earlier_run() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, TINY2);
+        classify_run(&core, "main", "c2", false, TINY2);
+        classify_run(&core, "main", "c2", false, &TINY2[..1]);
+        let (run_id, events) = classify_run(&core, "h", "c3", false, TINY2);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result)[0].1, FailureClassification::PreExisting);
+    }
+
+    /// GAF-1100 AC1: a whole-suite run on main that lacks the test still makes it New.
+    #[test]
+    fn classify_test_missing_from_every_baseline_run_is_new_once_a_whole_run_lacks_it() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &TINY2[..1]);
+        classify_run(&core, "main", "c2", false, &TINY2[..1]);
+        let (run_id, events) = classify_run(&core, "h", "c3", false, TINY2);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result)[0].1, FailureClassification::New);
+    }
+
+    /// GAF-1100 AC2: twenty branch runs since main's flaky runs do not hide them.
+    #[test]
+    fn classify_test_flaky_on_main_stays_flaky_after_many_branch_runs() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::FAILED)]);
+        classify_run(&core, "main", "c2", false, &[("a.ts", "t", status::PASSED)]);
+        for _ in 0..20 {
+            classify_run(&core, "feat", "c3", true, &[("a.ts", "t", status::PASSED)]);
+        }
+        let (run_id, events) = classify_run(&core, "feat", "c3", true, &[("a.ts", "t", status::FAILED)]);
+
+        let result = core.classify_failures(&run_id, Some("main"), &events);
+        assert_eq!(labels(&result)[0].1, FailureClassification::Flaky);
+    }
+
+    /// GAF-1100 AC5: a pass of a test flaky on main is not a fix, and FIX lines carry the file.
+    #[test]
+    fn compare_does_not_list_a_test_flaky_on_main_as_fixed() {
+        let (core, _dir) = test_core();
+        let tests = |flaky: &'static str| [("a.ts", "t", flaky), ("b.ts", "u", status::FAILED)];
+        classify_run(&core, "main", "c1", false, &tests(status::PASSED));
+        classify_run(&core, "main", "c1", false, &tests(status::FAILED));
+        let (run_id, _) = classify_run(&core, "feat", "c2", false, &[("a.ts", "t", status::PASSED), ("b.ts", "u", status::PASSED)]);
+        let summary = RunSummary { total: 2, passed: 2, failed: 0, skipped: 0, duration: 10.0 };
+
+        let comparison = compare(&core, &run_id, &summary, "main").unwrap();
+        assert_eq!(comparison.fixed, vec!["u".to_string()]);
+        assert_eq!(comparison.fixed_tests, vec![("b.ts".to_string(), "u".to_string())]);
+    }
+
+    /// GAF-1100 AC4: the run's intelligence says which flaky tests it ran.
+    #[test]
+    fn intelligence_marks_flaky_tests_this_run_did_not_run() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::FAILED)]);
+        let (run_id, _) = classify_run(&core, "main", "c1", false, &[("b.ts", "u", status::PASSED)]);
+
+        let flaky = core.get_test_intelligence(Some(&run_id)).unwrap().flaky_tests;
+        assert_eq!(flaky.iter().map(|f| f.in_run).collect::<Vec<_>>(), vec![Some(false)]);
+        assert_eq!(serde_json::to_value(&flaky[0]).unwrap()["in_run"], false);
+    }
+
+    /// GAF-1100 AC6: an interrupted run is listed, marked, and never a baseline.
+    #[test]
+    fn interrupted_run_is_listed_and_is_no_baseline() {
+        let (core, _dir) = test_core();
+        classify_run(&core, "main", "c1", false, &[("a.ts", "t", status::PASSED)]);
+        let stopped = core.start_run(RunMetadata { branch: Some("main".into()), commit: Some("c2".into()), dirty: Some(false), ..default_metadata() }).unwrap();
+        core.record_test(&stopped, &TestEvent { name: "t".into(), status: status::FAILED.into(), duration: 1.0, file_path: Some("a.ts".into()), error: None, retry_count: None, flaky: None, suite: None, line: None, variant: None, package: None, error_stack: None }).unwrap();
+        core.interrupt_run(&stopped).unwrap();
+
+        let runs = core.query_runs(10).unwrap();
+        assert_eq!((runs[0].id.as_str(), runs[0].status.as_str()), (stopped.as_str(), "interrupted"));
+        let (run_id, events) = classify_run(&core, "feat", "c3", false, &[("a.ts", "t", status::FAILED)]);
+        assert_eq!(labels(&core.classify_failures(&run_id, Some("main"), &events))[0].1, FailureClassification::New);
     }
 }

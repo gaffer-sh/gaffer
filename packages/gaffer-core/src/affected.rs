@@ -12,8 +12,7 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use crate::error::GafferError;
-use crate::graph::{build_graph, build_graph_cached, has_inline_rust_tests, GraphCache, ImportGraph};
+use crate::graph::{build_graph, has_inline_rust_tests, rust_crate_tests, rust_workspace_crates, ImportGraph};
 use crate::types::{AffectedTest, AffectedTestSignal, AffectedTestsSignalCoverage};
 
 /// History-derived candidates for a single changed source file. Produced by a
@@ -98,9 +97,8 @@ const TEST_SUFFIXES: &[&str] = &[
 /// Default confidence for graph-traversal-derived hits.
 const GRAPH_CONFIDENCE: f64 = 0.7;
 
-/// Default max BFS depth for graph traversal. 3 hops covers most real
-/// service→consumer→test chains without blowing up the result set.
-const GRAPH_MAX_DEPTH: usize = 3;
+/// A test in the same Rust crate as the changed file: the crate compiles as one unit.
+const SAME_CRATE_CONFIDENCE: f64 = 0.8;
 
 /// Common test file prefixes (Python style).
 const TEST_PREFIXES: &[&str] = &["test_"];
@@ -147,7 +145,7 @@ pub fn find_affected_tests(project_root: &Path, changed_files: &[String]) -> Vec
     }
 
     let mut affected: Vec<AffectedTest> = results.into_values().collect();
-    affected.sort_by(|a, b| b.confidence.partial_cmp(&a.confidence).unwrap_or(std::cmp::Ordering::Equal));
+    sort_by_confidence(&mut affected);
     affected
 }
 
@@ -156,10 +154,7 @@ pub fn find_affected_tests(project_root: &Path, changed_files: &[String]) -> Vec
 /// changed source file (BFS depth ≤ 3, confidence 0.7). Results are unioned
 /// across all three strategies via noisy-OR on the per-test-file confidence.
 ///
-/// The graph build walks the project tree from scratch on every call. For
-/// the persistent variant — first call walks, subsequent calls skip
-/// unchanged files via mtime comparison — see
-/// `find_affected_tests_with_graph_cached`.
+/// The graph build walks the project tree from scratch on every call.
 pub fn find_affected_tests_with_graph(project_root: &Path, changed_files: &[String]) -> Vec<AffectedTest> {
     let mut hits: HashMap<String, Vec<AffectedTest>> = HashMap::new();
     apply_per_file_strategies(project_root, changed_files, &mut hits);
@@ -168,37 +163,9 @@ pub fn find_affected_tests_with_graph(project_root: &Path, changed_files: &[Stri
     // test-file inputs, so all-test-file inputs produce zero work there.
     if has_any_non_test_input(changed_files) {
         let (graph, _scanned) = build_graph(project_root);
-        apply_graph_strategy(&graph, changed_files, &mut hits);
+        apply_graph_strategy(project_root, &graph, changed_files, &mut hits);
     }
     compose_results(hits)
-}
-
-/// Cached variant of `find_affected_tests_with_graph`. The graph is
-/// persisted to `cache_db` (typically `<project>/.gaffer/graph.db`);
-/// the first call walks + extracts everything and writes the cache,
-/// subsequent calls re-extract only files whose mtime has changed.
-///
-/// Returns `GafferError::Database` on cache open / SQL failures (corrupt DB,
-/// permission denied, full disk). The CLI in `commands::affected_tests::run`
-/// catches this, logs a warning, and falls back to the in-memory variant —
-/// the user always gets a result.
-pub fn find_affected_tests_with_graph_cached(
-    project_root: &Path,
-    changed_files: &[String],
-    cache_db: &Path,
-) -> Result<Vec<AffectedTest>, GafferError> {
-    let mut hits: HashMap<String, Vec<AffectedTest>> = HashMap::new();
-    apply_per_file_strategies(project_root, changed_files, &mut hits);
-
-    if !has_any_non_test_input(changed_files) {
-        return Ok(compose_results(hits));
-    }
-
-    let mut cache = GraphCache::open(cache_db)?;
-    let (graph, _scanned, _re_extracted) = build_graph_cached(project_root, &mut cache)?;
-    apply_graph_strategy(&graph, changed_files, &mut hits);
-
-    Ok(compose_results(hits))
 }
 
 /// Whether the input has at least one non-test file — i.e., a candidate for
@@ -230,9 +197,7 @@ pub struct AffectedTestsRun {
 /// consumers honestly.
 ///
 /// When `use_graph` is false, only the heuristic + history strategies run.
-/// When `use_graph` is true, the import-graph BFS runs in memory (no cache;
-/// the cached variant has its own entry point because it returns a
-/// `Result<_, GafferError>` that this signature does not expose).
+/// When `use_graph` is true, the import-graph BFS runs in memory.
 pub fn find_affected_tests_with_history(
     project_root: &Path,
     changed_files: &[String],
@@ -249,7 +214,7 @@ pub fn find_affected_tests_with_history(
 
     if use_graph && has_any_non_test_input(changed_files) {
         let (graph, _scanned) = build_graph(project_root);
-        apply_graph_strategy(&graph, changed_files, &mut hits);
+        apply_graph_strategy(project_root, &graph, changed_files, &mut hits);
         attempted.push("import_graph".to_string());
     }
 
@@ -301,14 +266,15 @@ pub fn find_affected_tests_with_history(
     }
 }
 
-/// Strategies 1, 2, 4: heuristic naming-convention, directory-proximity and
-/// Rust inline self-test. All cheap and per-file; the cached and in-memory
-/// variants share this step.
+/// Strategies 1, 2, 4: heuristic naming-convention, directory-proximity, and
+/// Rust inline self-test plus every test of the same crate and of the crates that depend on it. All cheap and per-file; every graph entry point
+/// shares this step.
 fn apply_per_file_strategies(
     project_root: &Path,
     changed_files: &[String],
     hits: &mut HashMap<String, Vec<AffectedTest>>,
 ) {
+    let mut crates = None;
     for source_file in changed_files {
         let source_path = project_root.join(source_file);
         if is_test_file(source_file) {
@@ -337,13 +303,25 @@ fn apply_per_file_strategies(
                     hits.entry(t.test_file.clone()).or_default().push(t);
                 }
             }
+            let crates = crates.get_or_insert_with(|| rust_workspace_crates(project_root));
+            for test_file in rust_crate_tests(project_root, crates, source_file) {
+                let t = AffectedTest {
+                    test_file,
+                    confidence: SAME_CRATE_CONFIDENCE,
+                    strategy: "rust_same_crate".to_string(),
+                    source_file: source_file.clone(),
+                    signals: Vec::new(),
+                };
+                hits.entry(t.test_file.clone()).or_default().push(t);
+            }
         }
     }
 }
 
 /// Strategy 3: import-graph reverse reachability. Filters the BFS
-/// frontier to test files only.
+/// frontier to test files, and Rust source files that hold inline tests.
 fn apply_graph_strategy(
+    project_root: &Path,
     graph: &ImportGraph,
     changed_files: &[String],
     hits: &mut HashMap<String, Vec<AffectedTest>>,
@@ -353,9 +331,13 @@ fn apply_graph_strategy(
             continue;
         }
         let target = Path::new(source_file);
-        for importer in graph.reverse_reachable(target, GRAPH_MAX_DEPTH) {
+        for importer in graph.reverse_reachable(target, usize::MAX) {
             let importer_str = importer.to_string_lossy().to_string();
-            if !is_test_file(&importer_str) {
+            let is_test = is_test_file(&importer_str);
+            let inline_tests = !is_test
+                && importer_str.ends_with(".rs")
+                && std::fs::read_to_string(project_root.join(&importer)).is_ok_and(|s| has_inline_rust_tests(&s));
+            if !is_test && !inline_tests {
                 continue;
             }
             let t = AffectedTest {
@@ -375,12 +357,18 @@ fn apply_graph_strategy(
 fn compose_results(hits: HashMap<String, Vec<AffectedTest>>) -> Vec<AffectedTest> {
     let mut combined: Vec<AffectedTest> = hits.into_values().map(combine_noisy_or)
         .collect();
-    combined.sort_by(|a, b| {
+    sort_by_confidence(&mut combined);
+    combined
+}
+
+/// Confidence descending, then test file path, so a hash map's order never reaches the output.
+fn sort_by_confidence(tests: &mut [AffectedTest]) {
+    tests.sort_by(|a, b| {
         b.confidence
             .partial_cmp(&a.confidence)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.test_file.cmp(&b.test_file))
     });
-    combined
 }
 
 /// Combine multiple independent confidence observations of the same test
@@ -439,12 +427,13 @@ fn collect_signals(observations: &[AffectedTest]) -> Vec<AffectedTestSignal> {
         b.confidence
             .partial_cmp(&a.confidence)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.strategy.cmp(&b.strategy))
     });
     signals
 }
 
 /// Check if a file path looks like a test file.
-fn is_test_file(path: &str) -> bool {
+pub fn is_test_file(path: &str) -> bool {
     let lower = path.to_lowercase();
     if TEST_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
         return true;
@@ -979,6 +968,46 @@ mod tests {
     }
 
     #[test]
+    fn equal_confidence_results_come_out_in_test_path_order_on_every_run() {
+        let dir = temp_dir();
+        let tests = dir.path().join("src/__tests__");
+        fs::create_dir_all(&tests).unwrap();
+        fs::write(dir.path().join("src/auth.ts"), "").unwrap();
+        let mut expected: Vec<String> = (0..20).map(|i| format!("src/__tests__/t{i:02}.test.ts")).collect();
+        for f in &expected {
+            fs::write(dir.path().join(f), "").unwrap();
+        }
+        expected.sort();
+        let changed = ["src/auth.ts".to_string()];
+        for _ in 0..5 {
+            let heuristic: Vec<String> =
+                find_affected_tests(dir.path(), &changed).into_iter().map(|t| t.test_file).collect();
+            let graph: Vec<String> = find_affected_tests_with_graph(dir.path(), &changed)
+                .into_iter()
+                .map(|t| t.test_file)
+                .collect();
+            assert_eq!(heuristic, expected);
+            assert_eq!(graph, expected);
+        }
+    }
+
+    #[test]
+    fn equal_confidence_signals_come_out_in_strategy_order() {
+        let obs = |strategy: &str| AffectedTest {
+            test_file: "src/lib.rs".to_string(),
+            confidence: 0.9,
+            strategy: strategy.to_string(),
+            source_file: "src/lib.rs".to_string(),
+            signals: Vec::new(),
+        };
+        for _ in 0..5 {
+            let signals = collect_signals(&[obs("rust_inline_tests"), obs("naming_convention"), obs("a_strategy")]);
+            let names: Vec<&str> = signals.iter().map(|s| s.strategy.as_str()).collect();
+            assert_eq!(names, ["a_strategy", "naming_convention", "rust_inline_tests"]);
+        }
+    }
+
+    #[test]
     fn noisy_or_combines_independent_observations() {
         // 0.9 + 0.7 → 1 - (1 - 0.9)(1 - 0.7) = 1 - 0.03 = 0.97
         let observations = vec![
@@ -1191,6 +1220,56 @@ mod tests {
         assert!(with_graph[0].test_file.ends_with("helpers.test.ts"));
         assert_eq!(with_graph[0].strategy, "import_graph");
         assert!((with_graph[0].confidence - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn graph_strategy_follows_imports_six_hops_away() {
+        // tests/page.test.ts -> src/h1.ts -> ... -> src/h5.ts -> src/strings.ts (GAF-1070).
+        let dir = temp_dir();
+        let src = dir.path().join("src");
+        let tests = dir.path().join("tests");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&tests).unwrap();
+        fs::write(src.join("strings.ts"), "export const s = 'x';").unwrap();
+        fs::write(src.join("h5.ts"), "import { s } from './strings';\nexport const h5 = s;").unwrap();
+        for i in 1..5 {
+            fs::write(
+                src.join(format!("h{i}.ts")),
+                format!("import {{ h{n} }} from './h{n}';\nexport const h{i} = h{n};", n = i + 1),
+            )
+            .unwrap();
+        }
+        fs::write(
+            tests.join("page.test.ts"),
+            "import { h1 } from '../src/h1';\ntest('x', () => {});",
+        )
+        .unwrap();
+
+        let results = find_affected_tests_with_graph(dir.path(), &["src/strings.ts".to_string()]);
+        assert_eq!(results.len(), 1, "got {results:?}");
+        assert_eq!(results[0].test_file, "tests/page.test.ts");
+        assert_eq!(results[0].strategy, "import_graph");
+    }
+
+    #[test]
+    fn graph_strategy_ends_on_an_import_cycle() {
+        // src/a.ts and src/b.ts import each other; the test imports a.ts.
+        let dir = temp_dir();
+        let src = dir.path().join("src");
+        let tests = dir.path().join("tests");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&tests).unwrap();
+        fs::write(src.join("a.ts"), "import { b } from './b';\nexport const a = 1;").unwrap();
+        fs::write(src.join("b.ts"), "import { a } from './a';\nexport const b = 2;").unwrap();
+        fs::write(
+            tests.join("cycle.test.ts"),
+            "import { a } from '../src/a';\ntest('x', () => {});",
+        )
+        .unwrap();
+
+        let results = find_affected_tests_with_graph(dir.path(), &["src/b.ts".to_string()]);
+        assert_eq!(results.len(), 1, "got {results:?}");
+        assert_eq!(results[0].test_file, "tests/cycle.test.ts");
     }
 
     #[test]

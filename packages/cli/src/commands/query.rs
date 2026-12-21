@@ -19,9 +19,9 @@ fn print_json(value: &impl Serialize, label: &str) -> Result<()> {
 
 /// Run a query subcommand. Opens the local DB read-only and delegates to the
 /// appropriate GafferCore query method.
-pub fn run(project_root: &Path, command: QueryCommand, pretty: bool) -> Result<()> {
-    let db_path = project_root.join(".gaffer").join("data.db");
-    if !db_path.exists() {
+pub fn run(project_root: &Path, db_path: &Path, command: QueryCommand, pretty: bool) -> Result<()> {
+    // A store not created yet is created here when the old per-folder one can be imported.
+    if !db_path.exists() && !project_root.join(".gaffer").join("data.db").exists() {
         anyhow::bail!(
             "No test data found. Run `gaffer test` first.\n\
              Expected database at: {}",
@@ -29,11 +29,11 @@ pub fn run(project_root: &Path, command: QueryCommand, pretty: bool) -> Result<(
         );
     }
 
-    let core = GafferCore::new(GafferConfig {
+    let core = GafferCore::open(GafferConfig {
         token: None,
         api_url: None,
         project_root: project_root.to_string_lossy().to_string(),
-    })
+    }, db_path)
     .context("Failed to open database")?;
 
     match command {

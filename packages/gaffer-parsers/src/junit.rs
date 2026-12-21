@@ -96,8 +96,9 @@ enum InsideElement {
 
 fn testcase_from(e: &quick_xml::events::BytesStart, suites: &[SuiteContext]) -> TestcaseContext {
     TestcaseContext {
-        name: get_attr(e, b"name").unwrap_or_else(|| "Unknown Test".to_string()),
-        classname: get_attr(e, b"classname"),
+        // jest-junit's default templates give a test outside any describe a leading space.
+        name: get_attr(e, b"name").map_or_else(|| "Unknown Test".to_string(), |n| n.trim().to_string()),
+        classname: get_attr(e, b"classname").map(|c| c.trim().to_string()),
         suite_name: suites
             .last()
             .map(|s| s.name.clone())
@@ -317,6 +318,7 @@ fn finalize_testcase(ctx: TestcaseContext, id: usize, suite_file: Option<&str>) 
         error_message,
         error_stack,
         file_path,
+        source_path: None,
         line: ctx.line,
         retry_attempt,
         started_at: None,

@@ -145,6 +145,117 @@ pub fn repo_root(project_root: &Path) -> PathBuf {
         .unwrap_or_else(|| project_root.to_path_buf())
 }
 
+/// The local run store (GAF-1058). With `--data-dir`, `<project_root>/.gaffer/data.db`. In a git
+/// checkout, `<git common dir>/gaffer/data.db`, one file for every worktree and subdirectory.
+/// Elsewhere, `<project_root>/.gaffer/data.db`.
+pub fn store_path(project_root: &Path, data_dir_given: bool) -> PathBuf {
+    let common_dir = (!data_dir_given).then(|| git_common_dir(project_root)).flatten();
+    match common_dir {
+        Some(dir) => dir.join("gaffer").join("data.db"),
+        None => project_root.join(".gaffer").join("data.db"),
+    }
+}
+
+/// The files changed against `base`, else the default branch (`origin/HEAD`, else
+/// `origin/main`, else `main`): the working tree against the merge-base of the base and
+/// HEAD, plus untracked files, relative to `project_root` and only those under it.
+/// Returns the ref, and the files or why the base can't be used.
+pub fn changed_files(project_root: &Path, base: Option<&str>) -> (String, Result<Vec<String>, String>) {
+    let base = match base {
+        Some(base) => base.to_string(),
+        None => ["origin/HEAD", "origin/main"]
+            .into_iter()
+            .find(|r| commit_of(project_root, r).is_some())
+            .unwrap_or("main")
+            .to_string(),
+    };
+    let files = diff_against(project_root, &base);
+    (base, files)
+}
+
+fn diff_against(dir: &Path, base: &str) -> Result<Vec<String>, String> {
+    if git_stdout(dir, &["rev-parse", "--is-inside-work-tree"]).is_none() {
+        return Err(format!("{} is not a git checkout", dir.display()));
+    }
+    let shallow_hint = || {
+        let shallow = git_stdout(dir, &["rev-parse", "--is-shallow-repository"]).is_some_and(|s| s.trim() == "true");
+        if shallow { "; this is a shallow clone: run `git fetch --unshallow` or fetch with a deeper `fetch-depth`" } else { "" }
+    };
+    let commit = commit_of(dir, base).ok_or_else(|| format!("{base} does not resolve to a commit{}", shallow_hint()))?;
+    let merge_base = git_stdout(dir, &["merge-base", &commit, "HEAD"])
+        .ok_or_else(|| format!("{base} and HEAD have no merge-base{}", shallow_hint()))?;
+    // `--no-renames` lists a renamed file's old path too, so its deletion is seen.
+    let diff = git_stdout(dir, &["diff", "--name-only", "--no-renames", "--relative", "-z", merge_base.trim()])
+        .ok_or_else(|| format!("git diff against {base} failed"))?;
+    let untracked = git_stdout(dir, &["ls-files", "--others", "--exclude-standard", "-z"])
+        .ok_or_else(|| "git ls-files failed".to_string())?;
+    let mut files: Vec<String> = diff.split('\0').chain(untracked.split('\0')).filter(|f| !f.is_empty()).map(str::to_string).collect();
+    let untracked: Vec<&str> = untracked.split('\0').collect();
+    let generated: Vec<String> = files.iter().filter(|f| untracked.contains(&f.as_str()) && is_generated(f, &files)).cloned().collect();
+    files.retain(|f| !generated.contains(f));
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// Lockfiles and the manifest whose change writes them.
+const LOCKFILE_MANIFESTS: &[(&str, &str)] = &[
+    ("Cargo.lock", "Cargo.toml"), ("pnpm-lock.yaml", "package.json"), ("package-lock.json", "package.json"),
+    ("yarn.lock", "package.json"), ("bun.lock", "package.json"), ("bun.lockb", "package.json"),
+    ("go.sum", "go.mod"), ("poetry.lock", "pyproject.toml"), ("uv.lock", "pyproject.toml"),
+];
+
+/// An untracked file that is never a reason to run tests: a report a test run wrote, a new
+/// `.gitignore`, or a lockfile the tools wrote (`cargo test` in a crate outside the
+/// workspace writes its own `Cargo.lock`) beside a manifest that is not among `changed`.
+fn is_generated(file: &str, changed: &[String]) -> bool {
+    let (dir, name) = file.rsplit_once('/').map_or(("", file), |(d, n)| (d, n));
+    let manifest = |m: &str| if dir.is_empty() { m.to_string() } else { format!("{dir}/{m}") };
+    crate::discovery::is_report_path(file)
+        || name == ".gitignore"
+        || LOCKFILE_MANIFESTS.iter().any(|(lock, m)| *lock == name && !changed.contains(&manifest(m)))
+}
+
+/// The commit `rev` names in `dir`. A `rev` starting with `-` would reach git as an option.
+fn commit_of(dir: &Path, rev: &str) -> Option<String> {
+    if rev.starts_with('-') {
+        return None;
+    }
+    git_stdout(dir, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).map(|s| s.trim().to_string())
+}
+
+/// Stdout of `git <args>` run in `dir`, `None` on failure.
+fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        // Inside a git hook these point at the hook's repo, not at `dir`.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--git-common-dir"])
+        // Inside a git hook these point at the hook's repo, not at `dir`.
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    // Relative (".git") from the main checkout, absolute from a linked worktree.
+    let common = dir.join(String::from_utf8_lossy(&output.stdout).trim());
+    Some(common.canonicalize().unwrap_or(common))
+}
+
 /// Detect the CI provider from environment variables.
 pub fn detect_ci_provider() -> Option<String> {
     if std::env::var("GITHUB_ACTIONS").is_ok() {
@@ -359,6 +470,140 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "git {args:?} failed");
         String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn every_worktree_and_subdirectory_of_a_repo_shares_one_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main");
+        std::fs::create_dir_all(main.join("packages/cli")).unwrap();
+        git(&main, &["init", "-q"]);
+        git(&main, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        git(&main, &["worktree", "add", "-q", "../wt"]);
+        let wt = dir.path().join("wt");
+
+        let shared = main.join(".git").canonicalize().unwrap().join("gaffer").join("data.db");
+        assert_eq!(store_path(&main, false), shared);
+        assert_eq!(store_path(&main.join("packages/cli"), false), shared);
+        assert_eq!(store_path(&wt, false), shared);
+    }
+
+    #[test]
+    fn data_dir_and_a_dir_outside_git_keep_the_store_in_the_project_root() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), &["init", "-q"]);
+        assert_eq!(store_path(repo.path(), true), repo.path().join(".gaffer/data.db"));
+
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(store_path(plain.path(), false), plain.path().join(".gaffer/data.db"));
+    }
+
+    fn write(dir: &Path, file: &str, text: &str) {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// A repo on `main` with `app/a.ts`, `app/b.ts` and `lib/c.ts` committed.
+    fn repo_on_main(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        git(dir, &["-c", "init.defaultBranch=main", "init", "-q"]);
+        for f in ["app/a.ts", "app/b.ts", "lib/c.ts"] {
+            write(dir, f, "1\n");
+        }
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "-q", "-m", "first"]);
+    }
+
+    #[test]
+    fn a_base_gives_committed_uncommitted_and_untracked_changes_under_the_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        repo_on_main(repo);
+        git(repo, &["checkout", "-q", "-b", "feature"]);
+        write(repo, "app/a.ts", "2\n");
+        write(repo, "lib/c.ts", "2\n");
+        git(repo, &["commit", "-q", "-am", "committed"]);
+        write(repo, "app/b.ts", "2\n");
+        write(repo, "app/new.ts", "1\n");
+        write(repo, "app/ignored.log", "1\n");
+        write(repo, ".gitignore", "*.log\n");
+
+        let (base, files) = changed_files(repo, Some("main"));
+        assert_eq!(base, "main");
+        assert_eq!(files.unwrap(), ["app/a.ts", "app/b.ts", "app/new.ts", "lib/c.ts"]);
+        let (_, files) = changed_files(&repo.join("app"), Some("main"));
+        assert_eq!(files.unwrap(), ["a.ts", "b.ts", "new.ts"]);
+    }
+
+    /// GAF-1102 AC6: a new `.gitignore`, or a lockfile written beside an unchanged manifest, changes nothing.
+    #[test]
+    fn untracked_gitignore_and_lockfiles_beside_an_unchanged_manifest_are_not_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        write(repo, "tools/xtask/Cargo.toml", "[package]\n");
+        write(repo, "web/package.json", "{}\n");
+        repo_on_main(repo);
+        write(repo, "tools/xtask/Cargo.lock", "x\n");
+        write(repo, "tools/.gitignore", "target\n");
+        write(repo, "web/package.json", "{\"a\":1}\n");
+        write(repo, "web/pnpm-lock.yaml", "x\n");
+        write(repo, "new/Cargo.toml", "[package]\n");
+        write(repo, "new/Cargo.lock", "x\n");
+
+        let (_, files) = changed_files(repo, Some("main"));
+        assert_eq!(files.unwrap(), ["new/Cargo.lock", "new/Cargo.toml", "web/package.json", "web/pnpm-lock.yaml"]);
+    }
+
+    #[test]
+    fn without_a_base_the_default_branch_is_origin_head_else_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = dir.path().join("upstream");
+        repo_on_main(&upstream);
+        git(dir.path(), &["clone", "-q", "upstream", "clone"]);
+        let clone = dir.path().join("clone");
+        git(&clone, &["checkout", "-q", "-b", "feature"]);
+        write(&clone, "lib/c.ts", "2\n");
+        let (base, files) = changed_files(&clone, None);
+        assert_eq!((base.as_str(), files.unwrap()), ("origin/HEAD", vec!["lib/c.ts".to_string()]));
+
+        git(&upstream, &["checkout", "-q", "-b", "feature"]);
+        write(&upstream, "app/a.ts", "2\n");
+        let (base, files) = changed_files(&upstream, None);
+        assert_eq!((base.as_str(), files.unwrap()), ("main", vec!["app/a.ts".to_string()]));
+    }
+
+    #[test]
+    fn a_missing_ref_or_a_dir_outside_git_says_why_the_base_cannot_be_used() {
+        let dir = tempfile::tempdir().unwrap();
+        repo_on_main(dir.path());
+        let (base, files) = changed_files(dir.path(), Some("nope"));
+        assert_eq!((base.as_str(), files.unwrap_err()), ("nope", "nope does not resolve to a commit".to_string()));
+        assert!(changed_files(dir.path(), Some("--output=x")).1.is_err());
+
+        let plain = tempfile::tempdir().unwrap();
+        let (base, files) = changed_files(plain.path(), None);
+        assert_eq!(base, "main");
+        assert!(files.unwrap_err().ends_with("is not a git checkout"));
+    }
+
+    #[test]
+    fn a_shallow_clone_without_the_merge_base_suggests_unshallowing() {
+        let dir = tempfile::tempdir().unwrap();
+        let upstream = dir.path().join("upstream");
+        repo_on_main(&upstream);
+        git(&upstream, &["checkout", "-q", "-b", "feature"]);
+        write(&upstream, "app/a.ts", "2\n");
+        git(&upstream, &["commit", "-q", "-am", "second"]);
+        let url = format!("file://{}", upstream.display());
+        git(dir.path(), &["clone", "-q", "--depth", "1", "--branch", "feature", &url, "clone"]);
+        let clone = dir.path().join("clone");
+        git(&clone, &["fetch", "-q", "--depth", "1", "origin", "main:refs/remotes/origin/main"]);
+
+        let (_, files) = changed_files(&clone, Some("origin/main"));
+        let why = files.unwrap_err();
+        assert!(why.starts_with("origin/main and HEAD have no merge-base"), "{why}");
+        assert!(why.contains("git fetch --unshallow"), "{why}");
     }
 
     fn ci(provider: Option<&str>, vars: &[(&str, &str)]) -> CiContext {

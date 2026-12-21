@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="19" failures="4" errors="0" time="0.074794">
+	<testsuite tests="0" failures="0" time="0.000000" name="example.com/shop/cmd/app" timestamp="2026-12-20T18:21:39Z">
+		<properties>
+			<property name="go.version" value="go1.27.5 linux/arm64"></property>
+		</properties>
+	</testsuite>
+	<testsuite tests="4" failures="0" time="0.001000" name="example.com/shop/internal/cart" timestamp="2026-12-20T18:21:39Z">
+		<properties>
+			<property name="go.version" value="go1.27.5 linux/arm64"></property>
+		</properties>
+		<testcase classname="example.com/shop/internal/cart" name="TestTotal/empty" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/cart" name="TestTotal/one" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/cart" name="TestTotal/two" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/cart" name="TestTotal" time="0.000000"></testcase>
+	</testsuite>
+	<testsuite tests="4" failures="2" skipped="1" time="0.001000" name="example.com/shop/internal/checkout" timestamp="2026-12-20T18:21:39Z">
+		<properties>
+			<property name="go.version" value="go1.27.5 linux/arm64"></property>
+		</properties>
+		<testcase classname="example.com/shop/internal/checkout" name="TestDue/ten" time="0.000000">
+			<failure message="Failed" type="">=== RUN   TestDue/ten&#xA;    checkout_test.go:23: Due(&#34;TEN&#34;) = 800, want 900&#xA;--- FAIL: TestDue/ten (0.00s)&#xA;</failure>
+		</testcase>
+		<testcase classname="example.com/shop/internal/checkout" name="TestDue" time="0.000000">
+			<failure message="Failed" type="">=== RUN   TestDue&#xA;--- FAIL: TestDue (0.00s)&#xA;</failure>
+		</testcase>
+		<testcase classname="example.com/shop/internal/checkout" name="TestGiftCards" time="0.000000">
+			<skipped message="=== RUN   TestGiftCards&#xA;    checkout_test.go:30: gift cards not implemented yet&#xA;--- SKIP: TestGiftCards (0.00s)&#xA;"></skipped>
+		</testcase>
+		<testcase classname="example.com/shop/internal/checkout" name="TestDue/nocode" time="0.000000"></testcase>
+	</testsuite>
+	<testsuite tests="7" failures="0" time="0.001000" name="example.com/shop/internal/money" timestamp="2026-12-20T18:21:39Z">
+		<properties>
+			<property name="go.version" value="go1.27.5 linux/arm64"></property>
+		</properties>
+		<testcase classname="example.com/shop/internal/money" name="TestAdd/zero" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestAdd/simple" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestAdd/negative" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestAdd" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestFormat/dollars" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestFormat/cents" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/money" name="TestFormat" time="0.000000"></testcase>
+	</testsuite>
+	<testsuite tests="4" failures="2" time="0.001000" name="example.com/shop/internal/report" timestamp="2026-12-20T18:21:39Z">
+		<properties>
+			<property name="go.version" value="go1.27.5 linux/arm64"></property>
+		</properties>
+		<testcase classname="example.com/shop/internal/report" name="TestLine/discount" time="0.000000">
+			<failure message="Failed" type="">=== RUN   TestLine/discount&#xA;    report_test.go:24: Line(&#34;TEN&#34;) = &#34;due $8.00&#34;, want &#34;due $9.00&#34;&#xA;--- FAIL: TestLine/discount (0.00s)&#xA;</failure>
+		</testcase>
+		<testcase classname="example.com/shop/internal/report" name="TestLine" time="0.000000">
+			<failure message="Failed" type="">=== RUN   TestLine&#xA;--- FAIL: TestLine (0.00s)&#xA;</failure>
+		</testcase>
+		<testcase classname="example.com/shop/internal/report" name="TestLine/plain" time="0.000000"></testcase>
+		<testcase classname="example.com/shop/internal/report" name="TestFlakyNetwork" time="0.000000"></testcase>
+	</testsuite>
+</testsuites>

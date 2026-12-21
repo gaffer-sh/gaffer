@@ -85,6 +85,7 @@ impl Parser for CtrfParser {
                     error_message,
                     error_stack: test.trace.clone().filter(|t| !t.trim().is_empty()),
                     file_path: test.file_path.clone(),
+                    source_path: None,
                     line: test.line,
                     retry_attempt: test.retries.map(|r| r as u32),
                     started_at: None,

@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use dialoguer::Confirm;
 
+use crate::commands::affected_tests;
 use crate::commands::login::{self, DeviceFlowError};
 use crate::config;
 use crate::framework::{self, CiContext, CiJob, Framework, PatchResult};
@@ -31,23 +32,30 @@ pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
 
     println!();
 
-    // 1. Framework detection
-    let frameworks = framework::detect_frameworks(project_root);
-    if frameworks.is_empty() {
+    // 1. Framework detection, in subfolders when the root has none
+    let runners = framework::detect_runners(project_root);
+    if runners.is_empty() {
         println!(
             "  {} No test framework detected. Using default report patterns.",
             "Note:".bold()
         );
     } else {
-        for fw in &frameworks {
-            println!("  {} {}", "Detected:".bold(), fw);
+        for (runner, folders) in &runners {
+            println!("  {} {}", "Detected:".bold(), framework::runner_label(runner, folders));
         }
     }
 
-    // 2. Reporter setup guidance (for each detected framework)
-    for fw in &frameworks {
-        show_reporter_status(fw);
+    // 2. Reporter setup guidance (for each detected runner)
+    for (runner, folders) in &runners {
+        show_reporter_status(project_root, runner, folders);
+        if let Some(line) = folders_line(folders) {
+            println!("{line}");
+        }
     }
+    let frameworks: Vec<Framework> = runners
+        .into_iter()
+        .filter_map(|(fw, folders)| folders.is_empty().then_some(fw))
+        .collect();
 
     println!();
 
@@ -57,15 +65,13 @@ pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
             "  {} Monorepo detected. This config applies to tests run from",
             "Note:".bold()
         );
-        println!("  this directory and below. For other packages, run {} in each,",
-            "gaffer init".bold()
-        );
-        println!("  or use {} for a default token.", "gaffer init --global".bold());
+        println!("  this directory and every folder below it.");
         println!();
     }
 
-    // 3. Cloud auth (optional)
-    let token = if prompt_cloud_connect()? {
+    // 3. Cloud auth (optional; skipped as a no when stdin is not a terminal)
+    let interactive = std::io::stdin().is_terminal();
+    let token = if ask_cloud_connect(interactive, prompt_cloud_connect)? {
         match authenticate(api_base) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -118,10 +124,17 @@ pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
             "Done!".green().bold(),
             "gaffer test -- <your test command>".bold()
         );
-        println!(
-            "  To enable cloud sync later, run {} again.",
-            "gaffer init".bold()
-        );
+        if interactive {
+            println!(
+                "  To enable cloud sync later, run {} again.",
+                "gaffer init".bold()
+            );
+        } else {
+            println!(
+                "  Skipped connecting to Gaffer Cloud: no terminal to ask in. To connect later, run {}.",
+                "gaffer login".bold()
+            );
+        }
     }
     println!();
 
@@ -218,14 +231,21 @@ fn is_in_monorepo(project_root: &Path) -> bool {
     false
 }
 
-fn show_reporter_status(framework: &Framework) {
-    let result = framework::check_reporter(framework);
-    match result {
+fn show_reporter_status(project_root: &Path, runner: &Framework, folders: &[String]) {
+    let status = match runner {
+        Framework::CargoTest => PatchResult::Instructions(framework::cargo_test_setup(
+            project_root,
+            folders,
+            affected_tests::succeeds(&["cargo", "nextest", "--version"]),
+        )),
+        _ => framework::check_reporter(runner),
+    };
+    match status {
         PatchResult::AlreadyConfigured { file, format } => {
             println!(
                 "  {} {} — {} reporter already configured",
                 "Ready:".green().bold(),
-                file.file_name().unwrap_or_default().to_string_lossy(),
+                file.strip_prefix(project_root).unwrap_or(&file).display(),
                 format
             );
         }
@@ -234,6 +254,17 @@ fn show_reporter_status(framework: &Framework) {
             println!("{}", instructions);
         }
     }
+}
+
+/// For a runner found only in subfolders, where its setup and commands apply: not here, where
+/// a command such as `gotestsum -- ./...` finds no module.
+fn folders_line(folders: &[String]) -> Option<String> {
+    (!folders.is_empty()).then(|| format!("  {} {} (set up and run the commands above from each of these)", "Folders:".bold(), folders.join(", ")))
+}
+
+/// With no terminal on stdin there is nobody to answer, so the cloud step is a no.
+fn ask_cloud_connect(interactive: bool, prompt: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    if interactive { prompt() } else { Ok(false) }
 }
 
 fn prompt_cloud_connect() -> Result<bool> {
@@ -522,15 +553,12 @@ fn workflow_step(project_root: &Path, frameworks: &[Framework]) -> Result<()> {
     Ok(())
 }
 
-/// Append `.gaffer/` to `.gitignore` if it exists and doesn't already contain it.
+/// Append `.gaffer/` to `.gitignore` unless it is already there; create the file when there is none.
 fn ensure_gitignore(project_root: &Path) {
     let gitignore_path = project_root.join(".gitignore");
-    if !gitignore_path.exists() {
-        return;
-    }
-
     let content = match std::fs::read_to_string(&gitignore_path) {
         Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => {
             eprintln!(
                 "  {} Could not read .gitignore: {}\n  Please manually add '.gaffer/' to your .gitignore.",
@@ -551,7 +579,7 @@ fn ensure_gitignore(project_root: &Path) {
 
     // Append .gaffer/ to .gitignore
     let mut new_content = content;
-    if !new_content.ends_with('\n') {
+    if !new_content.is_empty() && !new_content.ends_with('\n') {
         new_content.push('\n');
     }
     new_content.push_str(".gaffer/\n");
@@ -612,6 +640,13 @@ mod tests {
         assert!(matches!(poll("HTTP/1.1 503 Service Unavailable", "{}"), SessionPoll::Transient(_)));
         assert!(matches!(poll("HTTP/1.1 200 OK", "not json"), SessionPoll::Transient(_)));
     }
+    #[test]
+    fn the_cloud_question_is_asked_only_with_a_terminal() {
+        assert!(!ask_cloud_connect(false, || panic!("must not prompt without a terminal")).unwrap());
+        assert!(ask_cloud_connect(true, || Ok(true)).unwrap());
+        assert!(!ask_cloud_connect(true, || Ok(false)).unwrap());
+    }
+
     fn workflows_dir(root: &Path) -> PathBuf {
         let dir = root.join(".github/workflows");
         std::fs::create_dir_all(&dir).unwrap();
@@ -787,6 +822,20 @@ mod tests {
         assert!(with.contains("report_path: target/nextest/ci/junit.xml\n"), "{with}");
     }
     #[test]
+    fn a_runner_in_subfolders_names_them_and_one_at_the_root_names_none() {
+        let line = folders_line(&["svc/a".to_string(), "svc/b".to_string()]).unwrap();
+        assert!(line.ends_with(" svc/a, svc/b (set up and run the commands above from each of these)"), "{line}");
+        assert_eq!(folders_line(&[]), None);
+    }
+
+    #[test]
+    fn dotnet_ci_writes_trx_where_the_upload_looks() {
+        let yaml = render(&Framework::DotNet(PathBuf::from("A.Tests.csproj")), &ctx(PackageManager::Npm), None);
+        assert!(yaml.contains("run: mkdir -p .gaffer/reports && dotnet test --logger trx --results-directory .gaffer/reports\n"), "{yaml}");
+        assert!(yaml.contains("report_path: .gaffer/reports/\n"), "{yaml}");
+    }
+
+    #[test]
     fn rspec_writes_junit_only_with_the_formatter_in_the_bundle() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("Gemfile"), "gem 'rspec'\n").unwrap();
@@ -803,5 +852,17 @@ mod tests {
             "{with}"
         );
         assert!(with.contains("report_path: .gaffer/reports/junit.xml\n"), "{with}");
+    }
+
+    #[test]
+    fn gitignore_is_created_when_missing_and_appended_once() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".gitignore");
+        ensure_gitignore(root.path());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), ".gaffer/\n");
+        std::fs::write(&path, "node_modules").unwrap();
+        ensure_gitignore(root.path());
+        ensure_gitignore(root.path());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "node_modules\n.gaffer/\n");
     }
 }

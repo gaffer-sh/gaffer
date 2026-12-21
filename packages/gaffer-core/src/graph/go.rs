@@ -95,7 +95,7 @@ impl ImportExtractor for GoExtractor {
         // keyword. Doing this with a single regex over arbitrary code would
         // false-positive heavily, so first we slice to the import section.
         let import_blocks = extract_import_sections(source);
-        let mut specs = Vec::new();
+        let mut specs = vec![SAME_PACKAGE.to_string()];
         for block in import_blocks {
             for caps in import_regex().captures_iter(&block) {
                 if let Some(m) = caps.get(1).or_else(|| caps.get(2)) {
@@ -115,9 +115,15 @@ impl ImportExtractor for GoExtractor {
     fn resolve_many(
         &self,
         specifier: &str,
-        _importing_file: &Path,
+        importing_file: &Path,
         project_root: &Path,
     ) -> Vec<PathBuf> {
+        if specifier == SAME_PACKAGE {
+            return match importing_file.parent() {
+                Some(dir) if is_test_file(importing_file) => package_files(dir, project_root),
+                _ => Vec::new(),
+            };
+        }
         let index = self.ensure_index(project_root);
         // Find the longest matching module prefix. `myapp/foo/bar` matches
         // module `myapp` if no longer module also matches (`myapp/foo`).
@@ -144,37 +150,39 @@ impl ImportExtractor for GoExtractor {
             mod_dir.join(sub)
         };
 
-        if !pkg_dir.is_dir() {
-            return Vec::new();
-        }
-
-        // Fan out to every .go file in the directory (excluding _test.go —
-        // those are part of the package's own tests, not imported targets,
-        // and they shouldn't appear as edge targets from external importers).
-        let mut targets = Vec::new();
-        if let Ok(entries) = fs::read_dir(&pkg_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let filename = match path.file_name().and_then(|f| f.to_str()) {
-                    Some(f) => f,
-                    None => continue,
-                };
-                if !filename.ends_with(".go") {
-                    continue;
-                }
-                if filename.ends_with("_test.go") {
-                    continue;
-                }
-                if let Some(canonical) = canonicalize_within(&path, project_root) {
-                    targets.push(canonical);
-                }
-            }
-        }
-        targets
+        package_files(&pkg_dir, project_root)
     }
+}
+
+/// Specifier `extract_imports` adds to every file: from a `_test.go` file it
+/// resolves to the non-test files of its own directory. Go compiles a package
+/// as one unit, so a test (in `package foo` or `package foo_test`) depends on
+/// every file of the package even when the test file itself imports nothing.
+/// The NUL byte keeps it from colliding with a real import path.
+const SAME_PACKAGE: &str = "\0same-package";
+
+fn is_test_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|f| f.to_str())
+        .is_some_and(|f| f.ends_with("_test.go"))
+}
+
+/// Every non-test `.go` file in `pkg_dir`. `_test.go` files are the package's
+/// own tests, not import targets, so they never appear as edge targets.
+fn package_files(pkg_dir: &Path, project_root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(pkg_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path.extension().is_some_and(|ext| ext == "go")
+                && !is_test_file(path)
+        })
+        .filter_map(|path| canonicalize_within(&path, project_root))
+        .collect()
 }
 
 /// Pull out the substring(s) of source covered by `import "..."` and
@@ -330,7 +338,7 @@ import "fmt"
 func main() { fmt.Println("hi") }
         "#;
         let imports = GoExtractor::new().extract_imports(src);
-        assert_eq!(imports, vec!["fmt".to_string()]);
+        assert_eq!(imports, vec![SAME_PACKAGE.to_string(), "fmt".to_string()]);
     }
 
     #[test]
@@ -366,7 +374,7 @@ func main() {
         "#;
         let imports = GoExtractor::new().extract_imports(src);
         // Only the actual import; no false-positives from string literals.
-        assert_eq!(imports, vec!["fmt".to_string()]);
+        assert_eq!(imports, vec![SAME_PACKAGE.to_string(), "fmt".to_string()]);
     }
 
     #[test]
@@ -379,7 +387,7 @@ package main
 import "real"
         "#;
         let imports = GoExtractor::new().extract_imports(src);
-        assert_eq!(imports, vec!["real".to_string()]);
+        assert_eq!(imports, vec![SAME_PACKAGE.to_string(), "real".to_string()]);
     }
 
     #[test]
@@ -419,6 +427,61 @@ go 1.21
         assert_eq!(targets.len(), 2, "should fan out to a.go and b.go (not a_test.go), got {:?}", targets);
         assert!(targets.iter().any(|p| p.ends_with("a.go")));
         assert!(targets.iter().any(|p| p.ends_with("b.go")));
+    }
+
+    fn write(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    /// The end-to-end shop module of GAF-1072: `cart.go` and `checkout.go`
+    /// import `money`, the test files import nothing of the module except
+    /// `checkout_test.go` (which imports `cart`), and `report` stands alone.
+    #[test]
+    fn package_tests_reach_changes_through_their_package_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let money = "example.com/shop/internal/money";
+        write(&root.join("go.mod"), "module example.com/shop\n\ngo 1.21\n");
+        write(&root.join("internal/money/money.go"), "package money\n");
+        write(&root.join("internal/money/money_test.go"), "package money\n\nimport \"testing\"\n");
+        write(&root.join("internal/cart/cart.go"), &format!("package cart\n\nimport \"{money}\"\n"));
+        write(&root.join("internal/cart/cart_test.go"), "package cart\n\nimport \"testing\"\n");
+        write(&root.join("internal/checkout/checkout.go"), &format!("package checkout\n\nimport \"{money}\"\n"));
+        write(
+            &root.join("internal/checkout/checkout_test.go"),
+            "package checkout_test\n\nimport (\n\t\"testing\"\n\t\"example.com/shop/internal/cart\"\n)\n",
+        );
+        write(&root.join("internal/report/report.go"), "package report\n");
+        write(&root.join("internal/report/report_test.go"), "package report\n\nimport \"testing\"\n");
+
+        let (graph, _) = super::super::walker::build_graph(root);
+        let reached = graph.reverse_reachable(Path::new("internal/money/money.go"), 10);
+        for test in [
+            "internal/money/money_test.go",
+            "internal/cart/cart_test.go",
+            "internal/checkout/checkout_test.go",
+        ] {
+            assert!(reached.contains(Path::new(test)), "{test} not reached: {reached:?}");
+        }
+        assert!(
+            !reached.contains(Path::new("internal/report/report_test.go")),
+            "report_test.go reached: {reached:?}",
+        );
+    }
+
+    #[test]
+    fn only_test_files_depend_on_their_package_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join("pkg/a.go"), "package pkg\n");
+        write(&root.join("pkg/b.go"), "package pkg\n");
+        write(&root.join("pkg/a_test.go"), "package pkg_test\n");
+        let extractor = GoExtractor::new();
+
+        let from_test = extractor.resolve_many(SAME_PACKAGE, &root.join("pkg/a_test.go"), root);
+        assert_eq!(from_test.len(), 2, "a_test.go should reach a.go and b.go, got {from_test:?}");
+        assert!(extractor.resolve_many(SAME_PACKAGE, &root.join("pkg/a.go"), root).is_empty());
     }
 
     #[test]

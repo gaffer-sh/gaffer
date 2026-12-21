@@ -762,3 +762,18 @@ fn test_failed_file_with_a_failed_test_adds_no_extra_failure() {
         .count();
     assert_eq!(failed, report["data"]["summary"]["failed"].as_u64().unwrap() as usize);
 }
+
+#[test]
+fn test_vitest_absolute_paths_keep_the_whole_path_unserialized() {
+    let json = load_fixture("vitest-monorepo-root.json");
+    let registry = ParserRegistry::with_defaults();
+    let Some(Ok(gaffer_parsers::ParseResult::TestReport(report))) = registry.parse(&json, "vitest-results.json") else {
+        panic!("expected a test report");
+    };
+    let maths: Vec<_> = report.test_cases.iter().filter(|t| t.file_path.as_deref() == Some("src/math.test.ts")).collect();
+    let sources: BTreeSet<_> = maths.iter().filter_map(|t| t.source_path.as_deref()).collect();
+    assert_eq!(sources, BTreeSet::from(["/work/p2/apps/web/src/math.test.ts", "/work/p2/packages/shared/src/math.test.ts"]));
+
+    let serialized = parse_via_registry(&json, "vitest-results.json");
+    assert!(!serialized.to_string().contains("sourcePath"), "an upload stores only the short file path");
+}

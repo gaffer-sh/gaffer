@@ -10,16 +10,16 @@ use crate::types::HealthScore;
 /// Formula (matching TS implementation):
 ///   pass_rate * 0.6 + (100 - flaky_percentage) * 0.3 + trend_bonus * 0.1
 ///
-/// - pass_rate: 0–100 (percentage of tests that passed)
-/// - flaky_percentage: 0–100 (percentage of tests that are flaky)
+/// - pass_rate: 0–100, passed over `executed` (passed + failed); skipped tests are left out, as on the dashboard
+/// - flaky_percentage: 0–100 (percentage of executed tests that are flaky)
 /// - trend_bonus: 100 (improving), 50 (stable), 0 (declining)
 pub fn calculate_health_score(
-    total: i32,
+    executed: i32,
     passed: i32,
     flaky_count: u32,
     previous_score: Option<f64>,
 ) -> HealthScore {
-    if total == 0 {
+    if executed == 0 {
         return HealthScore {
             score: None,
             label: "no-data".to_string(),
@@ -29,8 +29,8 @@ pub fn calculate_health_score(
         };
     }
 
-    let pass_rate = (passed as f64 / total as f64) * 100.0;
-    let flaky_percentage = (flaky_count as f64 / total as f64) * 100.0;
+    let pass_rate = (passed as f64 / executed as f64) * 100.0;
+    let flaky_percentage = (flaky_count as f64 / executed as f64) * 100.0;
     let base = pass_rate * 0.6 + (100.0 - flaky_percentage) * 0.3;
 
     // Compute a neutral score (trend_bonus = 50) to determine trend direction

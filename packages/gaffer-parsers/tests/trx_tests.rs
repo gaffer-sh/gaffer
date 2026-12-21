@@ -179,3 +179,13 @@ fn registry_includes_trx_parser() {
     let ids = registry.parser_ids();
     assert!(ids.contains(&"trx"), "Registry should include TRX parser");
 }
+
+#[test]
+fn xunit_failed_test_keeps_its_stack_trace() {
+    let report = parse_fixture("xunit-stacktrace.trx");
+    let failed = report.test_cases.iter().find(|t| t.status == TestStatus::Failed).unwrap();
+    assert_eq!(failed.error_message.as_deref(), Some("System.DivideByZeroException : Attempted to divide by zero."));
+    let stack = failed.error_stack.as_deref().unwrap();
+    assert!(stack.contains("at Shop.Store.Cart.Average() in /work/proj/src/Shop.Store/Cart.cs:line 9"), "{stack}");
+    assert!(report.test_cases.iter().filter(|t| t.status != TestStatus::Failed).all(|t| t.error_stack.is_none()));
+}

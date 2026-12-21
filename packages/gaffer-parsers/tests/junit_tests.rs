@@ -824,3 +824,23 @@ fn test_suite_level_system_out_is_not_a_testcase() {
     assert_eq!(report["summary"]["total"], 1);
     assert!(report["testCases"][0].get("attachments").is_none());
 }
+
+// jest-junit with its default templates and addFileAttribute, real output: a test outside any
+// describe gets a leading space in name and classname. Trimmed, both read as Jest's own full name,
+// the name Jest's JSON report gives, so a test keeps its history across the two reporters.
+#[test]
+fn jest_junit_default_names_are_trimmed_to_jests_full_name() {
+    let report = parse_and_check(&load_fixture("jest-junit-defaults.xml"));
+    let cases = report["testCases"].as_array().unwrap();
+    let names: Vec<(&str, &str, &str)> = cases
+        .iter()
+        .map(|c| (c["name"].as_str().unwrap(), c["fullName"].as_str().unwrap(), c["filePath"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("cart total is the sum", "cart total is the sum", "src/fail/cart.test.js"),
+            ("cart is empty at first", "cart is empty at first", "src/fail/cart.test.js"),
+        ]
+    );
+}

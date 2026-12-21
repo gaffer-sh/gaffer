@@ -1,11 +1,12 @@
 //! Artifact discovery — find files written during the current test run.
 //!
 //! Two strategies:
-//! - `discover_reports`: gitignore-aware with overrides to whitelist report patterns
-//!   so gitignored report directories are still searched.
+//! - `discover_reports`: files matching the report patterns, gitignored or not.
 //! - `discover_context_files`: gitignore-disabled, finds modified non-report files
 //!   for diagnostic context (screenshots, logs, etc.).
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -25,27 +26,17 @@ fn is_fresh_file(entry: &ignore::DirEntry, not_before: SystemTime) -> bool {
             .is_some_and(|mtime| mtime >= not_before)
 }
 
-/// Discover report files matching the given glob patterns, rooted at project_root.
-/// Only returns files modified at or after `not_before` (filters out stale reports
-/// from previous runs).
-pub fn discover_reports(
-    project_root: &Path,
-    patterns: &[String],
-    not_before: SystemTime,
-) -> Vec<PathBuf> {
-    let mut ob = OverrideBuilder::new(project_root);
+/// Folders never searched for reports: dependencies, VCS data and tool caches, too large to walk.
+const REPORT_EXCLUDED_DIRS: &[&str] = &["node_modules", ".git", "__pycache__", ".tox", ".venv", "venv", ".gradle", ".m2"];
 
+/// Discover report files matching the given glob patterns, rooted at `root`. `.gitignore` is not
+/// read: reports usually sit in ignored build output (`build/`, `target/`). Only returns files
+/// modified at or after `not_before` (filters out stale reports from previous runs).
+pub fn discover_reports(root: &Path, patterns: &[String], not_before: SystemTime) -> Vec<PathBuf> {
+    let mut ob = OverrideBuilder::new(root);
     for pattern in patterns {
         if let Err(e) = ob.add(pattern) {
             eprintln!("[gaffer] Warning: invalid glob pattern '{}': {}", pattern, e);
-            continue;
-        }
-
-        // Also add directory-level overrides to prevent gitignore from pruning
-        // parent directories. e.g., "**/test-reports/**/*.xml" needs
-        // "**/test-reports/" to stay walkable.
-        for dir_override in extract_dir_overrides(pattern) {
-            let _ = ob.add(&dir_override);
         }
     }
 
@@ -57,64 +48,103 @@ pub fn discover_reports(
         }
     };
 
-    let mut found = Vec::new();
-
-    let walker = WalkBuilder::new(project_root)
-        .hidden(false)
+    let walker = WalkBuilder::new(root)
+        .standard_filters(false)
         .overrides(overrides)
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_str().is_some_and(|n| REPORT_EXCLUDED_DIRS.contains(&n)))
         .build();
 
-    for entry in walker {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-
-        if !is_fresh_file(&entry, not_before) {
-            continue;
-        }
-
-        if is_fixture_path(entry.path()) {
-            continue;
-        }
-
-        found.push(entry.into_path());
-    }
-
-    found
+    walker
+        .flatten()
+        .filter(|entry| is_fresh_file(entry, not_before))
+        // Only below `root`, so a run started inside an `examples` folder reads its own report.
+        .filter(|entry| !is_fixture_path(entry.path().strip_prefix(root).unwrap_or(entry.path())))
+        .map(ignore::DirEntry::into_path)
+        .collect()
 }
 
-/// Extract directory-level override patterns from a file pattern.
-/// These prevent gitignore from pruning directories our patterns need.
-///
-/// e.g., "**/test-reports/**/*.xml" → ["**/test-reports/", "**/test-reports/**/"]
-///       "**/coverage/lcov.info"    → ["**/coverage/"]
-///       "**/junit*.xml"            → [] (no directory component to protect)
-fn extract_dir_overrides(pattern: &str) -> Vec<String> {
-    let mut overrides = Vec::new();
-    let parts: Vec<&str> = pattern.split('/').collect();
+/// True when `rel`, a path relative to the repository root, matches a default report pattern.
+pub fn is_report_path(rel: &str) -> bool {
+    let mut ob = OverrideBuilder::new("");
+    for pattern in crate::config::DEFAULT_REPORT_PATTERNS {
+        let _ = ob.add(pattern);
+    }
+    ob.build().is_ok_and(|o| o.matched(rel, false).is_whitelist())
+}
 
-    let mut prefix = String::new();
-    for (i, part) in parts.iter().enumerate() {
-        if i == parts.len() - 1 {
-            break; // last segment is the filename pattern, skip
-        }
+/// Held while a `gaffer test` reads the reports written in `dir`: `<store dir>/runs/<key>.lock`,
+/// with the folder's path in `<key>.dir` beside it. The OS drops the lock when gaffer exits.
+pub struct RunLock {
+    _file: std::fs::File,
+    runs: PathBuf,
+    key: String,
+}
 
-        if !prefix.is_empty() {
-            prefix.push('/');
+impl RunLock {
+    /// Lock `dir`, first saying so on stderr and waiting when another run holds it. `None`
+    /// after a warning when the lock file cannot be made: the run goes on unlocked.
+    pub fn acquire(store_dir: &Path, dir: &Path) -> Option<Self> {
+        let runs = store_dir.join("runs");
+        // FNV-1a: stable across gaffer builds, unlike `DefaultHasher`.
+        let hash = dir.to_string_lossy().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+        let key = format!("{hash:016x}");
+        let opened = std::fs::create_dir_all(&runs).and_then(|()| {
+            std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(runs.join(format!("{key}.lock")))
+        });
+        let file = match opened {
+            Ok(file) => file,
+            Err(e) => {
+                eprintln!("[gaffer] Warning: could not create a lock in {}: {}; a second run here at the same time could count this run's tests", runs.display(), e);
+                return None;
+            }
+        };
+        if let Err(std::fs::TryLockError::WouldBlock) = file.try_lock() {
+            eprintln!("[gaffer] Another gaffer test is running in {}: waiting for it to finish, so neither reads the other's reports.", dir.display());
         }
-        prefix.push_str(part);
-
-        // Only add overrides for paths containing at least one concrete
-        // (non-wildcard) directory name
-        let has_concrete = prefix.split('/').any(|s| !s.is_empty() && !s.contains('*'));
-        if has_concrete {
-            overrides.push(format!("{}/", prefix));
+        if let Err(e) = file.lock() {
+            eprintln!("[gaffer] Warning: could not lock {}: {}", runs.display(), e);
         }
+        let _ = std::fs::write(runs.join(format!("{key}.dir")), dir.to_string_lossy().as_bytes());
+        Some(RunLock { _file: file, runs, key })
     }
 
-    overrides
+    /// The folders other `gaffer test` runs of this store are running in right now, or started in
+    /// at or after `since` (their `.dir` was written then), so a run that came and went is named too.
+    pub fn others(&self, since: SystemTime) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(&self.runs) else { return Vec::new() };
+        let started = |p: &Path| std::fs::metadata(p.with_extension("dir")).and_then(|m| m.modified()).is_ok_and(|t| t >= since);
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "lock") && p.file_stem().is_some_and(|s| *s != *self.key))
+            .filter(|p| started(p) || std::fs::File::open(p).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))))
+            .filter_map(|p| std::fs::read_to_string(p.with_extension("dir")).ok().map(PathBuf::from))
+            .collect()
+    }
+}
+
+/// Each report file present before a run, keyed by path, with its (mtime, size, content hash).
+pub type Snapshot = HashMap<PathBuf, (SystemTime, u64, u64)>;
+
+fn fingerprint(path: &Path) -> Option<(SystemTime, u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mut hasher = DefaultHasher::new();
+    std::fs::read(path).ok()?.hash(&mut hasher);
+    Some((meta.modified().ok()?, meta.len(), hasher.finish()))
+}
+
+/// Fingerprint every file matching `patterns` before the run, so `changed_since` can tell a
+/// report the run wrote from one it left untouched, whatever the filesystem clock's resolution.
+pub fn snapshot_reports(project_root: &Path, patterns: &[String]) -> Snapshot {
+    discover_reports(project_root, patterns, SystemTime::UNIX_EPOCH)
+        .into_iter()
+        .filter_map(|path| fingerprint(&path).map(|print| (path, print)))
+        .collect()
+}
+
+/// Keep the files that are new since `before`, or whose mtime, size or content changed.
+pub fn changed_since(files: Vec<PathBuf>, before: &Snapshot) -> Vec<PathBuf> {
+    files.into_iter().filter(|path| before.get(path).is_none_or(|old| fingerprint(path).as_ref() != Some(old))).collect()
 }
 
 /// Directories excluded from context file discovery at any nesting depth.
@@ -137,6 +167,14 @@ const CONTEXT_EXCLUDED_DIRS: &[&str] = &[
     ".m2",
 ];
 
+/// `bin/` and `obj/` beside a `*.csproj`: .NET build output. A `bin/` elsewhere (`src/bin` in Rust) is source.
+fn is_dotnet_build_output(name: &str, path: &Path) -> bool {
+    matches!(name, "bin" | "obj")
+        && path.parent().and_then(|p| std::fs::read_dir(p).ok()).is_some_and(|entries| {
+            entries.flatten().any(|e| e.path().extension().is_some_and(|x| x == "csproj"))
+        })
+}
+
 /// Maximum entries per top-level subdirectory before bailing out (layer 2).
 const SUBTREE_ENTRY_LIMIT: usize = 1000;
 
@@ -154,7 +192,7 @@ pub fn discover_context_files(
     not_before: SystemTime,
     exclude: &[PathBuf],
 ) -> Vec<PathBuf> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
     let exclude_set: HashSet<&Path> = exclude.iter().map(|p| p.as_path()).collect();
 
@@ -169,7 +207,7 @@ pub fn discover_context_files(
         .ignore(false)
         .filter_entry(|e| {
             if let Some(name) = e.file_name().to_str() {
-                if e.depth() > 0 && CONTEXT_EXCLUDED_DIRS.contains(&name) {
+                if e.depth() > 0 && (CONTEXT_EXCLUDED_DIRS.contains(&name) || is_dotnet_build_output(name, e.path())) {
                     return false;
                 }
             }
@@ -253,4 +291,23 @@ fn is_fixture_path(path: &Path) -> bool {
         }
         false
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_files_leave_out_dotnet_build_output() {
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["Tests/Tests.csproj", "Tests/bin/Debug/Tests.dll", "Tests/obj/project.assets.json", "src/bin/tool.rs"] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "x").unwrap();
+        }
+        let found = discover_context_files(dir.path(), SystemTime::UNIX_EPOCH, &[]);
+        let mut found = found;
+        found.sort();
+        assert_eq!(found, [PathBuf::from("Tests/Tests.csproj"), PathBuf::from("src/bin/tool.rs")]);
+    }
 }

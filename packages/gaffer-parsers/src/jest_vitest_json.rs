@@ -47,6 +47,8 @@ impl Parser for JestVitestParser {
 
         for test_result in &report.test_results {
             let file_path = normalize_file_path(&test_result.name);
+            let raw_path = test_result.name.replace('\\', "/");
+            let source_path = (raw_path != file_path).then_some(raw_path);
 
             for assertion in &test_result.assertion_results {
                 id_counter += 1;
@@ -77,6 +79,7 @@ impl Parser for JestVitestParser {
                     duration_ms,
                     error_message,
                     file_path: Some(file_path.clone()),
+                    source_path: source_path.clone(),
                     line: assertion.location.as_ref().map(|l| l.line),
                     error_stack: None,
                     retry_attempt: None,
@@ -109,6 +112,7 @@ impl Parser for JestVitestParser {
                     duration_ms: None,
                     error_message: Some(error_message),
                     file_path: Some(file_path.clone()),
+                    source_path: source_path.clone(),
                     line: None,
                     error_stack: None,
                     retry_attempt: None,

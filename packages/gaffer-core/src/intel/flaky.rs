@@ -65,7 +65,9 @@ pub fn detect_flaky_tests(history: &[HistoricalTest]) -> Vec<FlakyTestResult> {
         let mut comparisons: u32 = 0;
         let mut flips: u32 = 0;
         let mut last_flip_timestamp: Option<&str> = None;
+        let mut runs_per_commit: HashMap<&str, u32> = HashMap::new();
         for run in runs {
+            *runs_per_commit.entry(run.commit).or_default() += 1;
             if let Some(prev) = last_status.insert(run.commit, run.status) {
                 comparisons += 1;
                 if prev != run.status {
@@ -76,15 +78,16 @@ pub fn detect_flaky_tests(history: &[HistoricalTest]) -> Vec<FlakyTestResult> {
         }
         let flip_rate = if comparisons > 0 { flips as f64 / comparisons as f64 } else { 0.0 };
 
-        let distinct_patterns = max_distinct_failure_patterns(runs);
+        let distinct_patterns = max_distinct_failure_patterns(runs, file_path);
 
         if flips == 0 && distinct_patterns < MIN_DISTINCT_FAILURE_PATTERNS {
             continue;
         }
 
-        let total_runs = runs.len() as u32;
+        // The runs the flips were compared across: those on a commit that ran more than once.
+        let total_runs = runs_per_commit.values().filter(|&&n| n > 1).sum();
         let failed_count = runs.iter().filter(|r| r.status == "failed").count();
-        let failure_rate = failed_count as f64 / total_runs as f64;
+        let failure_rate = failed_count as f64 / runs.len() as f64;
 
         let pattern_variance = if distinct_patterns <= 1 {
             0.0
@@ -104,6 +107,7 @@ pub fn detect_flaky_tests(history: &[HistoricalTest]) -> Vec<FlakyTestResult> {
             total_runs,
             composite_score,
             last_flipped_at: last_flip_timestamp.map(|s| s.to_string()),
+            in_run: None,
         });
     }
 
@@ -116,7 +120,7 @@ pub fn detect_flaky_tests(history: &[HistoricalTest]) -> Vec<FlakyTestResult> {
 /// The most distinct normalized failure messages seen on any one commit that has at
 /// least MIN_SAMPLE_SIZE runs. Empty/missing errors don't count, so a test failing with
 /// no error data isn't flagged on bad data alone.
-fn max_distinct_failure_patterns(runs: &[Execution]) -> usize {
+fn max_distinct_failure_patterns(runs: &[Execution], file_path: &str) -> usize {
     let mut by_commit: HashMap<&str, (usize, HashSet<String>)> = HashMap::new();
     for run in runs {
         let (count, patterns) = by_commit.entry(run.commit).or_default();
@@ -125,7 +129,7 @@ fn max_distinct_failure_patterns(runs: &[Execution]) -> usize {
             continue;
         }
         if let Some(msg) = run.error {
-            let normalized = normalize_error_message(msg);
+            let normalized = normalize_error_message(&comparable_error(msg, file_path));
             if !normalized.is_empty() {
                 patterns.insert(normalized);
             }
@@ -137,6 +141,40 @@ fn max_distinct_failure_patterns(runs: &[Execution]) -> usize {
         .map(|(_, patterns)| patterns.len())
         .max()
         .unwrap_or(0)
+}
+
+/// The part of an error that says what went wrong: the checkout root removed and stack
+/// frame lines (`at ...`) dropped. Which frames the runner adds varies between runs of the
+/// same code (Jest in-band vs a worker), so it is no sign of flakiness (GAF-1094).
+fn comparable_error(message: &str, file_path: &str) -> String {
+    without_checkout_root(message, file_path)
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("at "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `message` with the checkout's root removed, so the same failure in two worktrees of one
+/// repository compares equal. The root is the absolute path before `/<file_path>`.
+fn without_checkout_root(message: &str, file_path: &str) -> String {
+    let message = message.replace('\\', "/");
+    let file = file_path.replace('\\', "/");
+    if file.is_empty() || file.starts_with('/') {
+        return message;
+    }
+    let Some(at) = message.find(&format!("/{file}")) else {
+        return message;
+    };
+    let start = message[..at]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace() || matches!(c, '(' | '\'' | '"' | '`'))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let root = &message[start..=at];
+    if root.len() < 2 {
+        return message;
+    }
+    message.replace(root, "")
 }
 
 struct Execution<'a> {
@@ -160,6 +198,7 @@ mod tests {
             started_at: started_at.to_string(),
             error_message: None,
             clean_commit: Some("c1".to_string()),
+            branch: "main".to_string(),
         }
     }
 
@@ -179,6 +218,7 @@ mod tests {
             started_at: started_at.to_string(),
             error_message: Some(error.to_string()),
             clean_commit: Some("c1".to_string()),
+            branch: "main".to_string(),
         }
     }
 
@@ -230,6 +270,22 @@ mod tests {
         let result = detect_flaky_tests(&history);
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].flip_count, 1);
+    }
+
+    /// GAF-1089: "N times in M runs" counts only the runs the flips were compared across.
+    #[test]
+    fn total_runs_counts_only_runs_on_a_commit_that_ran_more_than_once() {
+        let mut history = vec![
+            make_test("test", "passed", "run-1", "2026-01-01T00:00:00Z"),
+            make_test("test", "failed", "run-2", "2026-01-02T00:00:00Z"),
+        ];
+        for i in 3..8 {
+            let t = make_test("test", "passed", &format!("run-{i}"), &format!("2026-01-{i:02}T00:00:00Z"));
+            history.push(on_commit(t, Some(&format!("other-{i}"))));
+        }
+
+        let result = detect_flaky_tests(&history);
+        assert_eq!((result[0].flip_count, result[0].total_runs), (1, 2));
     }
 
     #[test]
@@ -549,5 +605,54 @@ mod tests {
         if result.len() >= 2 {
             assert!(result[0].composite_score >= result[1].composite_score);
         }
+    }
+
+    /// GAF-1094: one failure in two worktrees of the repository is one error, not flakiness.
+    #[test]
+    fn same_error_in_two_checkouts_is_not_flaky() {
+        let history: Vec<HistoricalTest> = (0..5)
+            .map(|i| {
+                let root = if i % 2 == 0 { "/work/proj" } else { "/work/wt" };
+                let mut t = make_failed_test(
+                    "adds",
+                    &format!("run-{i}"),
+                    &format!("2026-01-0{}T00:00:00Z", i + 1),
+                    &format!("{root}/tests/test_cart.py:3: in test_total\n    assert total == 5\nE   assert 4 == 5"),
+                );
+                t.file_path = "tests/test_cart.py".to_string();
+                t
+            })
+            .collect();
+
+        assert!(detect_flaky_tests(&history).is_empty());
+    }
+
+    /// GAF-1094: Jest ends the stack in its worker in one run and in-band in the next.
+    #[test]
+    fn same_error_with_different_runner_frames_is_not_flaky() {
+        let history: Vec<HistoricalTest> = (0..5)
+            .map(|i| {
+                let (root, last) = if i % 2 == 0 { ("/work/proj", "jest-runner/build/index.js:315:7") } else { ("/work/wt", "jest-runner/build/testWorker.js:106:12") };
+                let mut t = make_failed_test(
+                    "add is broken on purpose",
+                    &format!("run-{i}"),
+                    &format!("2026-01-0{}T00:00:00Z", i + 1),
+                    &format!("Error: expect(received).toBe(expected) // Object.is equality\n\nExpected: 5\nReceived: 4\n    at Object.<anonymous> ({root}/__tests__/broken.test.js:3:21)\n    at runTest (/work/proj/node_modules/{last})"),
+                );
+                t.file_path = "__tests__/broken.test.js".to_string();
+                t
+            })
+            .collect();
+
+        assert!(detect_flaky_tests(&history).is_empty());
+    }
+
+    #[test]
+    fn without_checkout_root_strips_the_root_before_the_test_file() {
+        let strip = |m: &str| without_checkout_root(m, "__tests__/a.test.js");
+        assert_eq!(strip("at x (/work/wt/__tests__/a.test.js:3:21) and /work/wt/src/m.js:1"), "at x (__tests__/a.test.js:3:21) and src/m.js:1");
+        assert_eq!(strip(r"at C:\repo\__tests__\a.test.js:3"), "at __tests__/a.test.js:3");
+        assert_eq!(strip("no path here"), "no path here");
+        assert_eq!(without_checkout_root("/a.test.js failed", "a.test.js"), "/a.test.js failed");
     }
 }

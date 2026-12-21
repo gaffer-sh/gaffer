@@ -1,117 +1,78 @@
 //! Failure clustering — ported from the dashboard's TS implementation.
 //!
-//! Groups failed tests with similar error messages using Levenshtein distance
+//! Groups failed tests whose error, without its stack frames and variable parts, is the same,
 //! to identify patterns caused by the same root issue.
 
 use regex::Regex;
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::db::FailedTest;
 use crate::types::FailureCluster;
 
-/// Similarity threshold — errors must be at least 70% similar to cluster together.
-/// Matches the TypeScript original (`DEFAULT_SIMILARITY_THRESHOLD = 0.7`).
-const SIMILARITY_THRESHOLD: f64 = 0.7;
-
 /// Maximum error message length for comparison (performance guard).
 const MAX_ERROR_LENGTH: usize = 500;
 
-/// Cluster failed tests by error message similarity.
+/// Cluster failed tests by error message.
 ///
-/// Algorithm:
-/// 1. Normalize error messages (strip line numbers, UUIDs, timestamps, etc.)
-/// 2. For each unassigned failure, create a new cluster
-/// 3. Find all other unassigned failures with similarity ≥ threshold, add to cluster
-/// 4. Sort clusters by count descending
+/// Two failures share a cluster when their errors match once stack frames, line numbers, ids,
+/// UUIDs and timestamps are stripped, so the same failure in two files clusters and
+/// `expected 1 to be +0` and `expected 3 to be 4` do not (GAF-1096). Failures with no error of
+/// their own (Go's `Failed` for a parent of a failed subtest) are grouped by file, else by suite.
+/// Clusters are sorted by count descending.
 pub fn cluster_failures(failures: &[FailedTest]) -> Vec<FailureCluster> {
-    if failures.is_empty() {
-        return Vec::new();
-    }
+    let mut clusters: Vec<FailureCluster> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
 
-    // Split into tests with and without error messages
-    let (with_errors, without_errors): (Vec<_>, Vec<_>) = failures
-        .iter()
-        .partition(|f| !f.error.trim().is_empty());
-
-    let mut clusters = Vec::new();
-
-    // Cluster tests with error messages by Levenshtein similarity
-    if !with_errors.is_empty() {
-        let normalized: Vec<String> = with_errors
-            .iter()
-            .map(|f| {
-                let norm = normalize_error_message(&f.error);
-                truncate_at_char_boundary(&norm, MAX_ERROR_LENGTH)
-            })
-            .collect();
-
-        let mut assigned = vec![false; with_errors.len()];
-
-        for i in 0..with_errors.len() {
-            if assigned[i] {
-                continue;
-            }
-
-            assigned[i] = true;
-            let mut test_names = vec![with_errors[i].name.clone()];
-            let mut file_paths = vec![with_errors[i].file_path.clone()];
-
-            for j in (i + 1)..with_errors.len() {
-                if assigned[j] {
-                    continue;
-                }
-
-                let sim = string_similarity(&normalized[i], &normalized[j]);
-                if sim >= SIMILARITY_THRESHOLD {
-                    assigned[j] = true;
-                    test_names.push(with_errors[j].name.clone());
-                    file_paths.push(with_errors[j].file_path.clone());
-                }
-            }
-
-            // Deduplicate file paths
-            file_paths.sort();
-            file_paths.dedup();
-
-            clusters.push(FailureCluster {
-                pattern: normalized[i].clone(),
-                count: test_names.len() as u32,
-                test_names,
-                file_paths,
-                similarity: SIMILARITY_THRESHOLD,
-            });
-        }
-    }
-
-    // Group tests without error messages by file path
-    if !without_errors.is_empty() {
-        let mut by_file: std::collections::HashMap<&str, Vec<&FailedTest>> =
-            std::collections::HashMap::new();
-        for f in &without_errors {
-            let key = if f.file_path.is_empty() {
-                "(unknown file)"
+    for f in failures {
+        let text = cluster_text(&f.error, &f.error_stack);
+        let (key, pattern) = if text.is_empty() {
+            let place = if !f.file_path.is_empty() {
+                f.file_path.as_str()
             } else {
-                &f.file_path
+                f.name.rsplit_once(" > ").map_or("(unknown file)", |(suite, _)| suite)
             };
-            by_file.entry(key).or_default().push(f);
-        }
-
-        for (file_path, group) in by_file {
-            let test_names: Vec<String> = group.iter().map(|f| f.name.clone()).collect();
-            clusters.push(FailureCluster {
-                pattern: format!("Failed tests in {} (no error message captured)", file_path),
-                count: test_names.len() as u32,
-                test_names,
-                file_paths: vec![file_path.to_string()],
-                similarity: SIMILARITY_THRESHOLD,
-            });
+            (format!("\0{place}"), format!("Failed tests in {} (no error message captured)", place))
+        } else {
+            let pattern = truncate_at_char_boundary(&normalize_error_message(&text), MAX_ERROR_LENGTH);
+            (pattern.clone(), pattern)
+        };
+        let i = *index.entry(key).or_insert_with(|| {
+            clusters.push(FailureCluster { pattern, count: 0, test_names: Vec::new(), file_paths: Vec::new(), similarity: 1.0 });
+            clusters.len() - 1
+        });
+        let cluster = &mut clusters[i];
+        cluster.count += 1;
+        cluster.test_names.push(f.name.clone());
+        if !cluster.file_paths.contains(&f.file_path) {
+            cluster.file_paths.push(f.file_path.clone());
         }
     }
 
-    // Sort by count descending
+    for c in &mut clusters {
+        c.file_paths.sort();
+    }
     clusters.sort_by_key(|c| std::cmp::Reverse(c.count));
-
     clusters
+}
+
+/// What a failure clusters on: its error up to the first stack frame, read from the stack when
+/// the error is only the stack's first line (jest-junit's `Expected: 5` / `Received: 4` sit
+/// below it). Empty for no error or a bare `Failed` / `Error` placeholder.
+fn cluster_text(error: &str, stack: &str) -> String {
+    let error = error.trim();
+    let source = if !error.is_empty() && stack.trim_start().starts_with(error) { stack.trim_start() } else { error };
+    let mut lines = source.lines();
+    let head = lines.next().unwrap_or("");
+    let text = std::iter::once(head)
+        .chain(lines.take_while(|l| !l.trim_start().starts_with("at ")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("failed") || text.eq_ignore_ascii_case("error") {
+        return String::new();
+    }
+    text.to_string()
 }
 
 // Compiled regexes for error normalization
@@ -169,55 +130,6 @@ pub(crate) fn normalize_error_message(message: &str) -> String {
     s.trim().to_string()
 }
 
-/// Calculate Levenshtein distance between two strings.
-/// Uses the two-row optimization for O(min(m,n)) space.
-fn levenshtein_distance(a: &str, b: &str) -> usize {
-    if a == b {
-        return 0;
-    }
-    if a.is_empty() {
-        return b.len();
-    }
-    if b.is_empty() {
-        return a.len();
-    }
-
-    // Use shorter string as "columns" to minimize memory
-    let (a, b) = if a.len() > b.len() { (b, a) } else { (a, b) };
-
-    let a_bytes = a.as_bytes();
-    let b_bytes = b.as_bytes();
-    let a_len = a_bytes.len();
-
-    let mut prev: Vec<usize> = (0..=a_len).collect();
-    let mut curr = vec![0usize; a_len + 1];
-
-    for j in 1..=b_bytes.len() {
-        curr[0] = j;
-        for i in 1..=a_len {
-            let cost = usize::from(a_bytes[i - 1] != b_bytes[j - 1]);
-            curr[i] = (prev[i] + 1).min(curr[i - 1] + 1).min(prev[i - 1] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-
-    prev[a_len]
-}
-
-/// Normalized similarity score between two strings (0.0–1.0).
-fn string_similarity(a: &str, b: &str) -> f64 {
-    if a == b {
-        return 1.0;
-    }
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-
-    let max_len = a.len().max(b.len());
-    let distance = levenshtein_distance(a, b);
-    1.0 - (distance as f64 / max_len as f64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,45 +139,8 @@ mod tests {
             name: name.to_string(),
             file_path: "src/test.ts".to_string(),
             error: error.to_string(),
+            error_stack: String::new(),
         }
-    }
-
-    // ---- Levenshtein ----
-
-    #[test]
-    fn levenshtein_identical_strings() {
-        assert_eq!(levenshtein_distance("hello", "hello"), 0);
-    }
-
-    #[test]
-    fn levenshtein_empty_strings() {
-        assert_eq!(levenshtein_distance("", ""), 0);
-        assert_eq!(levenshtein_distance("abc", ""), 3);
-        assert_eq!(levenshtein_distance("", "abc"), 3);
-    }
-
-    #[test]
-    fn levenshtein_single_edit() {
-        assert_eq!(levenshtein_distance("kitten", "sitten"), 1);
-        assert_eq!(levenshtein_distance("kitten", "kittens"), 1);
-    }
-
-    #[test]
-    fn levenshtein_known_distance() {
-        assert_eq!(levenshtein_distance("kitten", "sitting"), 3);
-    }
-
-    // ---- Similarity ----
-
-    #[test]
-    fn similarity_identical() {
-        assert!((string_similarity("hello", "hello") - 1.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn similarity_completely_different() {
-        let sim = string_similarity("abc", "xyz");
-        assert!(sim < 0.5);
     }
 
     // ---- Normalization ----
@@ -324,16 +199,15 @@ mod tests {
     }
 
     #[test]
-    fn similar_errors_cluster_together() {
+    fn the_same_error_clusters_and_a_different_value_does_not() {
         let failures = vec![
             make_failure("test_a", "Expected status 200, got 500"),
             make_failure("test_b", "Expected status 200, got 500"),
             make_failure("test_c", "Expected status 200, got 502"),
         ];
         let clusters = cluster_failures(&failures);
-        // All should be in one cluster (very similar errors)
-        assert_eq!(clusters.len(), 1);
-        assert_eq!(clusters[0].count, 3);
+        assert_eq!(clusters.len(), 2);
+        assert_eq!(clusters[0].count, 2);
     }
 
     #[test]
@@ -353,11 +227,13 @@ mod tests {
                 name: "test_a".to_string(),
                 file_path: "src/auth.test.ts".to_string(),
                 error: String::new(),
+                error_stack: String::new(),
             },
             FailedTest {
                 name: "test_b".to_string(),
                 file_path: "src/auth.test.ts".to_string(),
                 error: String::new(),
+                error_stack: String::new(),
             },
         ];
         let clusters = cluster_failures(&failures);

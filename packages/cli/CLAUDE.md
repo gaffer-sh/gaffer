@@ -57,28 +57,16 @@ Baseline outputs for representative scenarios are tracked alongside the integrat
 
 #### Graph cache
 
-The import graph is persisted to `<project>/.gaffer/graph.db` (SQLite). First call walks the project; subsequent calls re-extract only files whose mtime has changed (~10–50× speedup on a clean working tree).
+There is none: every call walks the project and builds the import graph in memory (GAF-1064 measured about 0.3s on this repo and under 2s on a 10,000-file tree). `--no-cache` is still accepted and does nothing, so older scripts keep working. A `.gaffer/graph.db` left by an older CLI is never read and can be deleted.
 
-Useful flags for development:
-
-```sh
-# Force a fresh in-memory build, bypassing the cache. Useful when iterating
-# on the algorithm so stale edges don't pollute results.
-./target/release/gaffer affected-tests --files <files> --no-cache
-
-# Reset the cache — delete and let the next call rebuild from scratch.
-rm -rf .gaffer/graph.db
-```
-
-If the cache fails (corrupt DB, permission denied), the CLI prints a warning to stderr and falls back to in-memory automatically. Pass `--no-cache` to silence the warning when you know the cache won't be available.
-
-### 4. Verify the suggested run command actually selects something real
+### 4. Verify the suggested commands actually select something real
 
 ```sh
-$(./target/release/gaffer affected-tests --files <files> --format json | jq -r .run_command) --reporter=verbose
+./target/release/gaffer test --affected --files <files> --dry-run
+./target/release/gaffer test --affected --files <files> -- <full suite command>
 ```
 
-If the framework can't find the spec, the affected-tests output is wrong regardless of what unit tests say.
+The first prints the selection and runs nothing. The second runs it: one command per package, in that package's directory. `affected-tests --print-cmd` prints the same commands as one shell string (`(cd <cwd> && <cmd>) && (…)`) for reading or `eval`; it cannot be passed as arguments to `gaffer test`. If the framework can't find the spec, the affected-tests output is wrong regardless of what unit tests say.
 
 ### 5. Report binary size on size-affecting changes
 

@@ -94,14 +94,20 @@ pub struct TestEvent {
     pub suite: Option<String>,
     /// Line number in the source file
     pub line: Option<u64>,
-    /// Error message including stack trace (if failed)
+    /// Error message (if failed); clustering and the summary line use it
     pub error: Option<String>,
+    /// The error's stack or details under the message, printed by `--show-errors`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_stack: Option<String>,
     /// Number of retries attempted by the framework's retry mechanism
     pub retry_count: Option<i32>,
     /// Whether the framework detected this as flaky (passed after retry)
     pub flaky: Option<bool>,
     /// The Playwright project; uploaded as `variant` so the server keys the test as a file upload would
     pub variant: Option<String>,
+    /// The monorepo package folder `gaffer test` put in front of `file_path` and the name; sync strips it again (GAF-1079)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -148,6 +154,9 @@ pub struct FlakyTestResult {
     pub total_runs: u32,
     pub composite_score: f64,
     pub last_flipped_at: Option<String>,
+    /// Whether the run this was computed for passed or failed the test; None outside a run (`gaffer query flaky`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_run: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,8 +204,7 @@ pub struct HealthScore {
 // Query types — returned by `gaffer query` subcommands
 // =============================================================================
 
-/// A recent test run summary, returned by `gaffer query runs`.
-/// Only includes finished runs (status = 'finished'), so `finished_at` is always present.
+/// A recent test run summary, returned by `gaffer query runs`: finished and interrupted runs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecentRun {
     pub id: String,
@@ -210,6 +218,8 @@ pub struct RecentRun {
     pub failed: i32,
     pub skipped: i32,
     pub duration_ms: f64,
+    /// `finished` or `interrupted` (Ctrl-C stopped it; it is never a baseline).
+    pub status: String,
 }
 
 /// A single test execution in historical context, returned by `gaffer query history`.
@@ -223,6 +233,8 @@ pub struct TestHistoryEntry {
     pub branch: Option<String>,
     pub commit_sha: Option<String>,
     pub started_at: String,
+    /// Tells apart two same-named tests in different files or packages.
+    pub file_path: Option<String>,
 }
 
 /// A failure search result across runs, returned by `gaffer query failures`.
@@ -252,7 +264,7 @@ pub struct ComparisonResult {
     pub baseline_run_id: String,
     /// Failed now, passed (or absent) on baseline
     pub new_failures: Vec<String>,
-    /// Passed now, failed on baseline
+    /// Passed now, failed on baseline, and not flaky on the baseline branch
     pub fixed: Vec<String>,
     /// Failed in both current and baseline
     pub pre_existing_failures: Vec<String>,
@@ -264,6 +276,12 @@ pub struct ComparisonResult {
     pub total_delta: i32,
     /// Coverage delta (if both runs have coverage data)
     pub coverage_delta: Option<CoverageDelta>,
+    /// `(file, name)` of each new failure, for the human output.
+    #[serde(skip)]
+    pub new_tests: Vec<(String, String)>,
+    /// `(file, name)` of each fixed test, for the human output.
+    #[serde(skip)]
+    pub fixed_tests: Vec<(String, String)>,
 }
 
 // =============================================================================
@@ -444,6 +462,73 @@ pub struct AffectedTestsResult {
     /// Every match found, including any left out of `affected`.
     #[serde(default)]
     pub total_matches: usize,
+    /// One command per package directory and runner, ordered by `cwd`.
+    #[serde(default)]
+    pub commands: Vec<AffectedCommand>,
+    /// Which tests `commands` runs, and why.
+    #[serde(default)]
+    pub selection: AffectedSelection,
+}
+
+/// How affected-tests chose what to run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AffectedSelection {
+    pub mode: SelectionMode,
+    /// Test files in `affected`.
+    pub selected: usize,
+    /// Equals `total_matches`.
+    pub total: usize,
+    /// True when `signals.unavailable` is not empty.
+    pub degraded: bool,
+    /// Set when `mode` is `all`.
+    pub fallback_reason: Option<FallbackReason>,
+    /// The file behind `run_all_file` or `deleted_file`.
+    pub fallback_file: Option<String>,
+    /// The ref the changed files were diffed against; `None` when `--files` was given.
+    pub base: Option<String>,
+    /// Changed files after dropping ignored ones.
+    pub changed_files: usize,
+    /// In mode `all`, the affected test files no generated command runs: no runner was found for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_runner: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionMode {
+    /// A run-everything trigger applied.
+    All,
+    /// The affected test files run.
+    Selected,
+    /// Nothing to run.
+    #[default]
+    None,
+}
+
+/// Why `mode` is `all`, in the order the triggers are checked.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackReason {
+    /// The base could not be diffed against: no git checkout, an unknown ref, or no merge-base.
+    BaseUnavailable,
+    RunAllFile,
+    DeletedFile,
+    Truncated,
+    EmptyDegraded,
+    /// A selected test file has no runner, so selecting would drop it.
+    NoRunner,
+}
+
+/// A command that runs the affected tests of one package.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AffectedCommand {
+    /// Directory to run in, relative to the git toplevel (else the project root), `/`-separated; `"."` for the root.
+    pub cwd: String,
+    pub framework: String,
+    /// Program and arguments; test file paths are relative to `cwd`.
+    pub argv: Vec<String>,
+    /// `argv` as one shell line, after `mkdir -p .gaffer/reports && ` when `argv` writes a report there.
+    pub run_command: String,
 }
 
 // =============================================================================
@@ -474,6 +559,8 @@ pub struct SyncResult {
 pub struct SyncedReport {
     pub run_id: String,
     pub project_id: String,
+    /// Absent from servers older than GAF-1088.
+    pub project_name: Option<String>,
     pub report_id: String,
 }
 

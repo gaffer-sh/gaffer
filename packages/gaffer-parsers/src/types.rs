@@ -42,6 +42,10 @@ pub struct TestCase {
     pub error_stack: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_path: Option<String>,
+    /// The path as the report wrote it, when `file_path` is a shortened form of it. Never
+    /// serialized, so an upload keys the test on `file_path` as before.
+    #[serde(skip)]
+    pub source_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

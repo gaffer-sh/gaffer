@@ -1,22 +1,13 @@
 //! Walk a project tree and build an `ImportGraph` from all source files.
 //!
-//! Two entry points:
-//! - `build_graph`: full in-memory build, no persistence. Suitable for
-//!   tests, one-shot runs, and any caller that doesn't want to write to
-//!   disk.
-//! - `build_graph_cached`: incremental build backed by SQLite. Reads
-//!   per-file mtimes from the cache, re-extracts only files whose mtime
-//!   differs, and reuses cached edges for the rest. First run is the
-//!   same cost as `build_graph` plus a write; subsequent runs are
-//!   typically 10–50× faster on a clean working tree.
+//! `build_graph` is the one entry point: a full in-memory build on every call.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use walkdir::{DirEntry, WalkDir};
 
-use super::cache::{mtime_ns, path_to_key, GraphCache};
 use super::{
     GoExtractor, ImportExtractor, ImportGraph, PythonExtractor, RustExtractor, TypeScriptExtractor,
 };
@@ -153,114 +144,19 @@ pub fn build_graph(project_root: &Path) -> (ImportGraph, usize) {
     (graph, scanned)
 }
 
-/// Cached counterpart to `build_graph`. Reads per-file mtimes from the
-/// cache; re-extracts only files whose mtime differs from the cached
-/// value; deletes cache entries for files no longer in the working
-/// tree.
-///
-/// On any cache error (corrupt DB, permission denied, etc.) the caller
-/// is expected to log a warning and fall back to `build_graph`. The
-/// CLI wrapper does this in `commands::affected_tests::run`.
-///
-/// Returns: graph, total files scanned, count of files re-extracted.
-/// The "re-extracted" count is the diagnostic that tells you how much
-/// work the cache saved (low number = big cache hit).
-pub fn build_graph_cached(
-    project_root: &Path,
-    cache: &mut GraphCache,
-) -> rusqlite::Result<(ImportGraph, usize, usize)> {
-    let mut graph = ImportGraph::new();
-    let extractors = Extractors::new();
-
-    let cached_mtimes = cache.list_files()?;
-    let mut seen_in_walk: HashSet<String> = HashSet::with_capacity(cached_mtimes.len());
-    let mut scanned: usize = 0;
-    let mut re_extracted: usize = 0;
-
-    for entry in walk(project_root) {
-        if scanned >= MAX_FILES {
-            break;
-        }
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let ext = match path.extension().and_then(|e| e.to_str()) {
-            Some(e) => e,
-            None => continue,
-        };
-        let extractor = match extractors.for_extension(ext) {
-            Some(e) => e,
-            None => continue,
-        };
-
-        scanned += 1;
-        let rel = match path.strip_prefix(project_root) {
-            Ok(r) => r.to_path_buf(),
-            Err(_) => continue,
-        };
-        let key = path_to_key(&rel);
-        seen_in_walk.insert(key.clone());
-
-        // mtime comparison decides whether to re-extract.
-        let mtime_read = entry.metadata().ok().and_then(|m| m.modified().ok());
-        let current_mtime = mtime_read.map(mtime_ns).unwrap_or(0);
-
-        if let Some(cached_mtime) = cached_mtimes.get(&key) {
-            if *cached_mtime == current_mtime && current_mtime != 0 {
-                // Unchanged: hydrate edges from cache.
-                for to_key in cache.edges_from(&key)? {
-                    graph.add_edge(rel.clone(), super::cache::key_to_path(&to_key));
-                }
-                continue;
-            }
-        }
-
-        // New or modified: re-extract.
-        re_extracted += 1;
-        let source = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[gaffer] graph: skipping {}: {}", rel.display(), e);
-                continue;
-            }
-        };
-
-        let mut targets_for_cache = Vec::new();
-        for spec in extractor.extract_imports(&source) {
-            for target in extractor.resolve_many(&spec, path, project_root) {
-                targets_for_cache.push(path_to_key(&target));
-                graph.add_edge(rel.clone(), target);
-            }
-        }
-        if current_mtime != 0 {
-            cache.replace_file_edges(&key, current_mtime, &targets_for_cache)?;
-        } else {
-            // Skip the cache write so we don't pin mtime=0, which would force
-            // a re-extract on every subsequent run for this file. The graph
-            // for *this* run is still correct — we just don't persist it.
-            eprintln!(
-                "[gaffer] graph: could not read mtime for {}; this file will not be cached",
-                rel.display(),
-            );
-        }
-    }
-
-    // Files in cache but absent from this walk → deleted from working tree.
-    // Remove them so stale edges don't pollute future reverse-reach queries.
-    let stale: HashSet<String> = cached_mtimes
-        .keys()
-        .filter(|k| !seen_in_walk.contains(*k))
-        .cloned()
-        .collect();
-    if !stale.is_empty() {
-        cache.delete_files(&stale)?;
-    }
-
-    Ok((graph, scanned, re_extracted))
+/// File extensions the import extractors handle.
+pub fn source_extensions() -> Vec<&'static str> {
+    Extractors::new().by_ext.into_keys().collect()
 }
 
-fn walk(project_root: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
+/// Every directory the graph walk visits under `project_root` (absolute paths), root included.
+pub fn walk_dirs(project_root: &Path) -> impl Iterator<Item = PathBuf> {
+    walk(project_root)
+        .filter(|e| e.file_type().is_dir())
+        .map(walkdir::DirEntry::into_path)
+}
+
+pub(super) fn walk(project_root: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
     WalkDir::new(project_root)
         .into_iter()
         .filter_entry(|e| !is_skipped_dir(e))
@@ -416,56 +312,5 @@ func TestThing(t *testing.T) { _ = utils.Thing }
 
         let (_, scanned) = build_graph(dir.path());
         assert_eq!(scanned, 1, "node_modules should be skipped");
-    }
-
-    #[test]
-    fn cache_picks_up_real_content_change() {
-        // Critical correctness test: when a file's content changes (and its
-        // mtime advances), the cache must re-extract and reflect the new
-        // edges — old edges from the previous content must not survive.
-        // A bug that left the cache write off the modified path would still
-        // pass mtime-only tests; this exercises content delta end-to-end.
-        let dir = tempfile::tempdir().unwrap();
-        let src = dir.path().join("src");
-        fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("a.ts"), "import './b';").unwrap();
-        fs::write(src.join("b.ts"), "").unwrap();
-        fs::write(src.join("c.ts"), "").unwrap();
-
-        let cache_path = dir.path().join("graph.db");
-
-        // First run: a -> b
-        {
-            let mut cache = super::GraphCache::open(&cache_path).unwrap();
-            let (graph, _scanned, _re) = build_graph_cached(dir.path(), &mut cache).unwrap();
-            let reach_b = graph.reverse_reachable(Path::new("src/b.ts"), 3);
-            assert!(reach_b.iter().any(|p| p.ends_with("a.ts")));
-            let reach_c = graph.reverse_reachable(Path::new("src/c.ts"), 3);
-            assert!(!reach_c.iter().any(|p| p.ends_with("a.ts")));
-        }
-
-        // Rewrite a.ts to import c instead of b. Bump mtime past 1s
-        // resolution so platforms with coarse-grained mtime (HFS+) still see
-        // the change.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        fs::write(src.join("a.ts"), "import './c';").unwrap();
-
-        // Second run: edges should reflect the new content (a -> c, NOT a -> b).
-        {
-            let mut cache = super::GraphCache::open(&cache_path).unwrap();
-            let (graph, _scanned, _re) = build_graph_cached(dir.path(), &mut cache).unwrap();
-            let reach_c = graph.reverse_reachable(Path::new("src/c.ts"), 3);
-            assert!(
-                reach_c.iter().any(|p| p.ends_with("a.ts")),
-                "after rewrite, a.ts should reach c.ts via the new import; got {:?}",
-                reach_c,
-            );
-            let reach_b = graph.reverse_reachable(Path::new("src/b.ts"), 3);
-            assert!(
-                !reach_b.iter().any(|p| p.ends_with("a.ts")),
-                "stale a -> b edge survived rewrite; got {:?}",
-                reach_b,
-            );
-        }
     }
 }

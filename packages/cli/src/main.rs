@@ -38,26 +38,16 @@ pub enum FailOn {
     New,
 }
 
-/// Policy for what `gaffer test --affected` does when no affected tests are found.
-///
-/// The safe default `Auto` only treats a confirmed-empty result (all signals
-/// available, all returned nothing) as success. When some signals were
-/// unavailable — i.e. we don't actually know whether tests are affected, only
-/// that the strategies we could run found nothing — `Auto` exits non-zero so
-/// CI doesn't silently green-light a degraded run. `Skip` and `Fail` are the
-/// explicit overrides for callers that have made an informed decision either
-/// way.
+/// Policy for what `gaffer test --affected` does when the selection is mode `none`:
+/// nothing changed that a test depends on, and no signal was unavailable. An empty
+/// selection while signals were unavailable is not `none`: it runs everything.
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 pub enum OnEmpty {
-    /// Exit 0 only when all signals were available; exit non-zero when some
-    /// signals were unavailable (degraded mode). Right balance for both
-    /// iterative dev and CI.
+    /// Exit 0.
     Auto,
-    /// Always exit 0 on empty, even if signals were unavailable. Right when
-    /// the caller has explicitly decided silent-skip is correct.
+    /// Exit 0.
     Skip,
-    /// Always exit non-zero on empty. Forces the caller to decide whether to
-    /// escalate to a broader run.
+    /// Exit non-zero.
     Fail,
 }
 
@@ -90,7 +80,7 @@ enum Commands {
         #[arg(long = "report", short = 'r')]
         reports: Vec<String>,
 
-        /// Directory for local data storage (default: current directory)
+        /// Keep the run store in `<dir>/.gaffer/data.db` (default: the git repository's shared store)
         #[arg(long)]
         data_dir: Option<PathBuf>,
 
@@ -115,18 +105,32 @@ enum Commands {
         #[arg(long)]
         shard: Option<String>,
 
-        /// Derive the wrapped command from `affected-tests`. Use with
-        /// `--files <changed-files>`. Collapses the canonical agentic
+        /// Derive the wrapped command from `affected-tests`, for the files
+        /// changed against `--base` (default: the default branch) or given
+        /// with `--files`. Collapses the canonical agentic
         /// loop into one invocation: gaffer runs the affected-tests
         /// strategy stack, scopes the runner to just those test files,
-        /// and parses results as usual. The trailing `-- <cmd>` is
-        /// ignored when `--affected` is set.
+        /// and parses results as usual. When it can't be sure (a lockfile,
+        /// manifest or config changed, a file was deleted, too many matches,
+        /// or nothing found while signals were unavailable) it runs
+        /// everything: the trailing `-- <cmd>` when given, else every runner.
         #[arg(long)]
         affected: bool,
 
-        /// Changed source files. Only meaningful with `--affected`.
+        /// Changed source files. Only meaningful with `--affected`. Wins over `--base`.
         #[arg(long = "files", num_args = 1.., requires = "affected")]
         files: Vec<String>,
+
+        /// With `--affected`, select from the files changed since the merge-base
+        /// of this ref and HEAD, uncommitted and untracked ones included.
+        /// Default: `origin/HEAD`, else `origin/main`, else `main`.
+        #[arg(long = "base", requires = "affected")]
+        base: Option<String>,
+
+        /// With `--affected`, print the selection as `gaffer affected-tests`
+        /// does (per `--format`) and exit 0 without running anything.
+        #[arg(long = "dry-run", requires = "affected")]
+        dry_run: bool,
 
         /// With `--affected`, disable the static import-graph strategy and
         /// fall back to naming + directory proximity heuristics only. Same
@@ -134,24 +138,20 @@ enum Commands {
         #[arg(long = "no-graph", requires = "affected")]
         no_graph: bool,
 
-        /// With `--affected`, force an in-memory graph build instead of
-        /// using the SQLite cache. Same semantics as
-        /// `gaffer affected-tests --no-cache`.
-        #[arg(long = "no-cache", requires = "affected")]
+        /// Ignored: the import graph is no longer cached. Accepted so older scripts keep working.
+        #[arg(long = "no-cache", requires = "affected", hide = true)]
         no_cache: bool,
 
-        /// What to do when `--affected` finds no affected tests:
-        /// `auto` (default — exit 0 if all signals were available, exit
-        /// non-zero if some were unavailable so callers don't silently
-        /// green-light a degraded run),
-        /// `skip` (always exit 0),
-        /// `fail` (always exit non-zero).
+        /// What to do when `--affected` has nothing to run (only ignored
+        /// files changed, or no test is affected and every signal was
+        /// available): `auto` (default) and `skip` exit 0, `fail` exits
+        /// non-zero.
         /// Only meaningful with `--affected`.
         #[arg(long = "on-empty", value_enum, default_value_t = OnEmpty::Auto, requires = "affected")]
         on_empty: OnEmpty,
 
         /// The test command to run (everything after --). Optional when
-        /// `--affected` is set; required otherwise.
+        /// `--affected` is set, where it is the command that runs everything.
         #[arg(trailing_var_arg = true)]
         command: Vec<String>,
     },
@@ -231,7 +231,7 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
 
-        /// Directory for local data storage (default: current directory)
+        /// Keep the run store in `<dir>/.gaffer/data.db` (default: the git repository's shared store)
         #[arg(long)]
         data_dir: Option<PathBuf>,
 
@@ -275,9 +275,15 @@ enum Commands {
 
     /// Find test files affected by source file changes
     AffectedTests {
-        /// Source files that changed (can be specified multiple times)
-        #[arg(long = "files", required = true, num_args = 1..)]
+        /// Source files that changed (can be specified multiple times). Wins over `--base`.
+        #[arg(long = "files", num_args = 1..)]
         files: Vec<String>,
+
+        /// Select from the files changed since the merge-base of this ref and
+        /// HEAD, uncommitted and untracked ones included. Default:
+        /// `origin/HEAD`, else `origin/main`, else `main`.
+        #[arg(long = "base")]
+        base: Option<String>,
 
         /// Directory for local data storage (default: current directory)
         #[arg(long)]
@@ -294,27 +300,21 @@ enum Commands {
         pretty: bool,
 
         /// Disable the static import-graph reverse-reachability strategy.
-        /// By default the graph runs: first call walks the project and
-        /// caches at `<project>/.gaffer/graph.db`; subsequent calls
-        /// incrementally update only files whose mtime has changed.
+        /// By default the graph runs: each call walks the project and builds
+        /// the graph in memory.
         /// `--no-graph` falls back to naming + directory proximity heuristics
         /// only — faster on huge codebases where the graph build is
         /// dominant, at the cost of missing indirect dependencies.
         #[arg(long = "no-graph")]
         no_graph: bool,
 
-        /// Force an in-memory graph build instead of using the SQLite
-        /// cache. Useful for ephemeral CI runs and read-only filesystems.
-        /// Cache failures already fall back to in-memory automatically;
-        /// this flag silences the fallback warning.
-        #[arg(long)]
+        /// Ignored: the import graph is no longer cached. Accepted so older scripts keep working.
+        #[arg(long, hide = true)]
         no_cache: bool,
 
-        /// Print only the bare `run_command` string to stdout (no JSON
-        /// wrapping). Exit 1 if no command is available so
-        /// `gaffer test -- $(gaffer affected-tests ... --print-cmd)`
-        /// fails fast on the empty case instead of running gaffer-test
-        /// with no wrapped command.
+        /// Print only the commands to stdout as one shell string (no JSON
+        /// wrapping), for reading or `eval`. Exit 1 if there is no command.
+        /// To run them, use `gaffer test --affected`.
         #[arg(long = "print-cmd")]
         print_cmd: bool,
     },
@@ -333,14 +333,14 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
 
-        /// Directory for local data storage (default: current directory)
+        /// Keep the run store in `<dir>/.gaffer/data.db` (default: the git repository's shared store)
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
 
     /// Query local test intelligence (health, flaky tests, durations, history)
     Query {
-        /// Directory for local data storage (default: current directory)
+        /// Keep the run store in `<dir>/.gaffer/data.db` (default: the git repository's shared store)
         #[arg(long)]
         data_dir: Option<PathBuf>,
 
@@ -412,7 +412,21 @@ pub enum ConfigCommand {
     List,
 }
 
+/// Exit quietly, as a SIGPIPE would, when the reader of stdout has gone (`gaffer … | head -1`):
+/// Rust ignores SIGPIPE, so `println!` panics on the closed pipe instead (GAF-1103).
+fn exit_quietly_on_closed_stdout() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload().downcast_ref::<String>().map_or("", String::as_str);
+        if message.starts_with("failed printing to stdout") && message.contains("Broken pipe") {
+            process::exit(141);
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    exit_quietly_on_closed_stdout();
     let cli = Cli::parse();
 
     match cli.command {
@@ -429,86 +443,78 @@ fn main() {
             shard,
             affected,
             files,
+            base,
+            dry_run,
             no_graph,
-            no_cache,
+            no_cache: _,
             on_empty,
             command,
         } => {
             let project_root = resolve_data_dir(data_dir.as_ref());
-            let config = Config::resolve(
+            let mut config = Config::resolve(
                 token.as_deref(),
                 api_url.as_deref(),
                 &reports,
                 &project_root,
                 config.as_deref(),
             );
+            config.db_path = git::store_path(&config.project_root, data_dir.is_some());
 
-            // Resolve the wrapped command. With `--affected`, derive it from affected-tests;
-            // otherwise require a trailing `-- <cmd>`.
-            let resolved_command = if affected {
-                if files.is_empty() {
-                    eprintln!("[gaffer] --affected requires --files <path> [<path>...]");
+            // Resolve the wrapped command. With `--affected`, derive it from affected-tests,
+            // working from the git toplevel; otherwise require a trailing `-- <cmd>`.
+            let affected_root = affected.then(|| git::repo_root(&project_root));
+            let resolved_commands = if let Some(root) = &affected_root {
+                let start = std::env::current_dir().unwrap_or_else(|_| project_root.clone());
+                let changes = commands::affected_tests::changes(root, &start, files, base.as_deref());
+                let result = commands::affected_tests::compute(
+                    root,
+                    &changes,
+                    /* graph */ !no_graph,
+                    &command,
+                );
+                if dry_run {
+                    if let Err(e) = commands::affected_tests::print(&result, &format) {
+                        eprintln!("[gaffer] Error: {:#}", e);
+                        process::exit(1);
+                    }
+                    process::exit(0);
+                }
+                eprintln!("[gaffer] --affected: {}", commands::affected_tests::mode_line(&result));
+                if result.selection.mode == gaffer_core::types::SelectionMode::None {
+                    process::exit(if on_empty == OnEmpty::Fail { 1 } else { 0 });
+                }
+                if result.commands.is_empty() {
+                    eprintln!("[gaffer] --affected: no test runner found to run everything; pass the full test command after `--`, e.g. gaffer test --affected -- npm test");
                     process::exit(1);
                 }
-                let (result, argv) = commands::affected_tests::compute_with_argv(
-                    &project_root,
-                    &files,
-                    /* graph */ !no_graph,
-                    no_cache,
-                );
-                match argv {
-                    Some(argv) => {
-                        let cmd = result.run_command.as_deref().unwrap_or("");
-                        if result.truncated {
-                            eprintln!(
-                                "[gaffer] --affected found {} affected test files, more than {}; running the whole suite: {}",
-                                result.total_matches,
-                                commands::affected_tests::RESULT_CAP,
-                                cmd
-                            );
-                        } else {
-                            eprintln!(
-                                "[gaffer] --affected selected {} test file(s); running: {}",
-                                result.total_matches, cmd
-                            );
-                        }
-                        argv
-                    }
-                    None => {
-                        let degraded = !result.signals.unavailable.is_empty();
-                        if degraded {
-                            eprintln!(
-                                "[gaffer] --affected: no affected tests, but signals were unavailable ({}). \
-                                 Consider escalating scope.",
-                                result.signals.unavailable.join(", ")
-                            );
-                        } else {
-                            eprintln!("[gaffer] --affected: no affected tests for the given files.");
-                        }
-                        let should_fail = match on_empty {
-                            OnEmpty::Auto => degraded,
-                            OnEmpty::Skip => false,
-                            OnEmpty::Fail => true,
-                        };
-                        process::exit(if should_fail { 1 } else { 0 });
+                if result.selection.mode == gaffer_core::types::SelectionMode::All {
+                    for c in &result.commands {
+                        eprintln!("[gaffer] --affected will run in {}: {}", c.cwd, c.run_command);
                     }
                 }
+                result.commands
             } else {
                 if command.is_empty() {
                     eprintln!(
                         "[gaffer] No command provided. Usage: gaffer test -- <command>\n\
-                         (or: gaffer test --affected --files <changed-files>)"
+                         (or: gaffer test --affected)"
                     );
                     process::exit(1);
                 }
-                command
+                vec![gaffer_core::types::AffectedCommand {
+                    cwd: ".".to_string(),
+                    framework: String::new(),
+                    run_command: command.join(" "),
+                    argv: command,
+                }]
             };
 
-            match commands::test::run(&config, &resolved_command, &reports, &format, show_errors, compare.as_deref(), fail_on.as_ref(), shard) {
+            match commands::test::run(&config, &resolved_commands, affected_root.as_deref(), &reports, &format, show_errors, compare.as_deref(), fail_on.as_ref(), shard) {
                 Ok(exit_code) => process::exit(exit_code),
                 Err(e) => {
                     eprintln!("[gaffer] Error: {:#}", e);
-                    process::exit(1);
+                    // 127, as a shell exits for a command it cannot find.
+                    process::exit(if commands::test::is_command_not_found(&e) { 127 } else { 1 });
                 }
             }
         }
@@ -547,13 +553,14 @@ fn main() {
             purge_exhausted,
         } => {
             let project_root = resolve_data_dir(data_dir.as_ref());
-            let config = Config::resolve(
+            let mut config = Config::resolve(
                 token.as_deref(),
                 api_url.as_deref(),
                 &[],
                 &project_root,
                 config.as_deref(),
             );
+            config.db_path = git::store_path(&config.project_root, data_dir.is_some());
             if let Err(e) = commands::sync::run(&config, retry_exhausted, purge_exhausted) {
                 eprintln!("[gaffer] Error: {:#}", e);
                 process::exit(1);
@@ -561,21 +568,24 @@ fn main() {
         }
         Commands::AffectedTests {
             files,
+            base,
             data_dir,
             format,
             pretty,
             no_graph,
-            no_cache,
+            no_cache: _,
             print_cmd,
         } => {
             let project_root = resolve_data_dir(data_dir.as_ref());
             let effective_format = if pretty { OutputFormat::Human } else { format };
+            let root = git::repo_root(&project_root);
+            let start = std::env::current_dir().unwrap_or_else(|_| project_root.clone());
+            let changes = commands::affected_tests::changes(&root, &start, files, base.as_deref());
             match commands::affected_tests::run(
-                &project_root,
-                &files,
+                &root,
+                &changes,
                 &effective_format,
                 /* graph */ !no_graph,
-                no_cache,
                 print_cmd,
             ) {
                 Ok(code) => process::exit(code),
@@ -592,13 +602,14 @@ fn main() {
             data_dir,
         } => {
             let project_root = resolve_data_dir(data_dir.as_ref());
-            let config = Config::resolve(
+            let mut config = Config::resolve(
                 token.as_deref(),
                 api_url.as_deref(),
                 &[],
                 &project_root,
                 config.as_deref(),
             );
+            config.db_path = git::store_path(&config.project_root, data_dir.is_some());
             if let Err(e) = commands::doctor::run(&config) {
                 eprintln!("[gaffer] Error: {:#}", e);
                 process::exit(1);
@@ -630,14 +641,16 @@ fn main() {
             command,
         } => {
             let project_root = resolve_data_dir(data_dir.as_ref());
-            if let Err(e) = commands::query::run(&project_root, command, pretty) {
+            let db_path = git::store_path(&project_root, data_dir.is_some());
+            if let Err(e) = commands::query::run(&project_root, &db_path, command, pretty) {
                 eprintln!("[gaffer] Error: {:#}", e);
                 process::exit(1);
             }
         }
         Commands::Config { config, command } => {
             let project_root = resolve_data_dir(None);
-            let config = Config::resolve(None, None, &[], &project_root, config.as_deref());
+            let mut config = Config::resolve(None, None, &[], &project_root, config.as_deref());
+            config.db_path = git::store_path(&config.project_root, false);
             if let Err(e) = commands::config::run(&config, command) {
                 eprintln!("[gaffer] Error: {:#}", e);
                 process::exit(1);
@@ -646,8 +659,8 @@ fn main() {
     }
 }
 
-/// Resolve the data directory (where `.gaffer/data.db` lives).
-/// Uses `--data-dir` if provided, otherwise the current working directory.
+/// Resolve the data directory: `--data-dir` if provided, otherwise the current working
+/// directory. The store goes in `<dir>/.gaffer/data.db` only with `--data-dir` (`git::store_path`).
 fn resolve_data_dir(data_dir: Option<&PathBuf>) -> PathBuf {
     let path = match data_dir {
         Some(dir) => {

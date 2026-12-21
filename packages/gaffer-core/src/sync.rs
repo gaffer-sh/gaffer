@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::Database;
 use crate::types::{
-    CiContext, CoverageMetrics, FailingSince, FileCoverageEntry, SyncResult, SyncedReport, Verdict,
+    CiContext, CoverageMetrics, FailingSince, FileCoverageEntry, SyncResult, SyncedReport, TestEvent, Verdict,
 };
 use crate::upload::dashboard_session_url;
 
@@ -94,6 +94,39 @@ pub struct IngestTest {
     pub variant: Option<String>,
 }
 
+/// The file and name the cloud keys a test on: without the package folder `gaffer test`
+/// put in front of them locally, so every upload path keeps one key per test (GAF-1079).
+pub fn cloud_identity(t: &TestEvent) -> (Option<String>, String) {
+    let Some(package) = t.package.as_deref() else {
+        return (t.file_path.clone(), t.name.clone());
+    };
+    // A test with no file carries its package in front of its name instead (GAF-1096).
+    let Some(file) = t.file_path.as_deref() else {
+        let name = t.name.strip_prefix(package).and_then(|n| n.strip_prefix(" > ")).unwrap_or(&t.name);
+        return (None, name.to_string());
+    };
+    let Some(short) = file.strip_prefix(package).and_then(|f| f.strip_prefix('/')) else {
+        return (t.file_path.clone(), t.name.clone());
+    };
+    let name = match t.name.strip_prefix(file) {
+        Some(rest) => format!("{short}{rest}"),
+        // A pytest module named from the repository root (GAF-1106) goes back to the package's own.
+        None => t.name.strip_prefix(&format!("{}.", package.replace('/', "."))).filter(|_| file.ends_with(".py")).unwrap_or(&t.name).to_string(),
+    };
+    (Some(short.to_string()), name)
+}
+
+/// `verdicts` with each prefixed test's local `(file_path, name)` added beside the key it was sent under.
+pub fn local_verdicts(mut verdicts: ServerVerdicts, tests: &[TestEvent]) -> ServerVerdicts {
+    for t in tests.iter().filter(|t| t.package.is_some()) {
+        let (file, name) = cloud_identity(t);
+        if let Some(v) = verdicts.get(&(file.unwrap_or_default(), name)).cloned() {
+            verdicts.insert((t.file_path.clone().unwrap_or_default(), t.name.clone()), v);
+        }
+    }
+    verdicts
+}
+
 /// Build an IngestPayload from a completed run's data in the database. `ci` is not
 /// stored on the run: it is captured by the `gaffer test` process and lives on in
 /// the serialized payload, which is what a later `gaffer sync` sends.
@@ -115,18 +148,21 @@ pub fn build_ingest_payload(
 
     let ingest_tests: Vec<IngestTest> = tests
         .into_iter()
-        .map(|t| IngestTest {
-            full_name: t.name.clone(),
-            name: t.name,
-            suite: t.suite,
-            line: t.line,
-            status: t.status,
-            duration_ms: t.duration,
-            file_path: t.file_path,
-            error: t.error,
-            retry_count: t.retry_count,
-            flaky: t.flaky,
-            variant: t.variant,
+        .map(|t| {
+            let (file_path, name) = cloud_identity(&t);
+            IngestTest {
+                full_name: name.clone(),
+                name,
+                suite: t.suite,
+                line: t.line,
+                status: t.status,
+                duration_ms: t.duration,
+                file_path,
+                error: t.error,
+                retry_count: t.retry_count,
+                flaky: t.flaky,
+                variant: t.variant,
+            }
         })
         .collect();
 
@@ -190,6 +226,8 @@ pub fn build_ingest_payload(
 struct IngestResponse {
     upload_session_id: String,
     project_id: Option<String>,
+    #[serde(default)]
+    project_name: Option<String>,
     /// The report this upload creates (GAF-795). Absent on older servers.
     #[serde(default)]
     report_id: Option<String>,
@@ -209,6 +247,7 @@ fn synced_report_from_response(run_id: &str, body: &str) -> Option<SyncedReport>
     Some(SyncedReport {
         run_id: run_id.to_string(),
         project_id: response.project_id?,
+        project_name: response.project_name,
         report_id: response.report_id?,
     })
 }
@@ -564,7 +603,7 @@ mod tests {
     }
 
     fn report() -> SyncedReport {
-        SyncedReport { run_id: "run-1".into(), project_id: "prj_1".into(), report_id: "rpt_1".into() }
+        SyncedReport { run_id: "run-1".into(), project_id: "prj_1".into(), project_name: None, report_id: "rpt_1".into() }
     }
 
     #[test]
@@ -623,6 +662,13 @@ mod tests {
         assert_eq!(synced_report_from_response("run-1", old), None);
         let new = r#"{"uploadSessionId":"upl_1","projectId":"prj_1","reportId":"rpt_1","verdicts":null,"verdictsComputedAt":null}"#;
         assert_eq!(synced_report_from_response("run-1", new), Some(report()));
+    }
+
+    #[test]
+    fn synced_report_reads_the_project_name_when_the_server_sends_it() {
+        let body = r#"{"uploadSessionId":"upl_1","projectId":"prj_1","projectName":"web-app","reportId":"rpt_1","verdicts":null,"verdictsComputedAt":null}"#;
+        let expected = SyncedReport { project_name: Some("web-app".into()), ..report() };
+        assert_eq!(synced_report_from_response("run-1", body), Some(expected));
     }
 
     #[test]
@@ -794,11 +840,13 @@ mod tests {
                 duration: 100.0,
                 file_path: Some("src/a.test.ts".to_string()),
                 error: None,
+                error_stack: None,
                 retry_count: None,
                 flaky: None,
                 suite: None,
                 line: None,
                 variant: None,
+                package: None,
             },
         )
         .unwrap();
@@ -841,9 +889,11 @@ mod tests {
             suite: Some("tests.test_bar.TestX".to_string()),
             line: Some(7),
             error: None,
+            error_stack: None,
             retry_count: None,
             flaky: None,
             variant: None,
+            package: None,
         }).unwrap();
         let summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 1.0 };
         db.finish_run("run-1", &summary, "2026-02-22T10:00:01Z").unwrap();
@@ -858,6 +908,67 @@ mod tests {
     }
 
     /// The `tests` a `gaffer test` upload sends for a Playwright JSON report.
+    /// GAF-1079: a monorepo test stored under its root-relative path goes to the cloud under the
+    /// package-relative path and name it had before, and a root test is sent unchanged.
+    #[test]
+    fn build_ingest_payload_sends_a_monorepo_test_under_its_package_path() {
+        let (db, _dir) = test_db();
+        let metadata = RunMetadata { branch: None, commit: None, ci_provider: None, framework: "vitest".to_string(), dirty: None };
+        db.insert_run("run-1", &metadata, "2026-02-22T10:00:00Z").unwrap();
+        let test = |file: &str, package: Option<&str>| TestEvent {
+            name: format!("{file} > math > adds"),
+            status: status::PASSED.to_string(),
+            duration: 1.0,
+            file_path: Some(file.to_string()),
+            suite: None,
+            line: None,
+            error: None,
+            error_stack: None,
+            retry_count: None,
+            flaky: None,
+            variant: None,
+            package: package.map(str::to_string),
+        };
+        db.insert_test("run-1", &test("packages/a/src/math.test.ts", Some("packages/a"))).unwrap();
+        db.insert_test("run-1", &test("src/root.test.ts", None)).unwrap();
+        let summary = RunSummary { total: 2, passed: 2, failed: 0, skipped: 0, duration: 2.0 };
+        db.finish_run("run-1", &summary, "2026-02-22T10:01:00Z").unwrap();
+
+        let payload = build_ingest_payload(&db, "run-1", &summary, CiContext::default()).unwrap();
+        let sent: Vec<_> = payload.tests.iter().map(|t| (t.file_path.as_deref(), t.name.as_str(), t.full_name.as_str())).collect();
+        assert_eq!(
+            sent,
+            [
+                (Some("src/math.test.ts"), "src/math.test.ts > math > adds", "src/math.test.ts > math > adds"),
+                (Some("src/root.test.ts"), "src/root.test.ts > math > adds", "src/root.test.ts > math > adds"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_server_label_sent_under_the_package_path_reaches_the_local_test() {
+        let verdict = Verdict { label: "new".to_string(), source: "server".to_string(), failing_since: None, computed_at: None };
+        let sent = ("src/m.test.ts".to_string(), "src/m.test.ts > adds".to_string());
+        let verdicts = ServerVerdicts::from([(sent.clone(), verdict)]);
+        let local = TestEvent {
+            name: "packages/a/src/m.test.ts > adds".to_string(),
+            status: status::FAILED.to_string(),
+            duration: 1.0,
+            file_path: Some("packages/a/src/m.test.ts".to_string()),
+            suite: None,
+            line: None,
+            error: None,
+            error_stack: None,
+            retry_count: None,
+            flaky: None,
+            variant: None,
+            package: Some("packages/a".to_string()),
+        };
+        let mapped = local_verdicts(verdicts, &[local]);
+        assert!(mapped.contains_key(&sent));
+        assert_eq!(mapped[&("packages/a/src/m.test.ts".to_string(), "packages/a/src/m.test.ts > adds".to_string())].label, "new");
+    }
+
     fn playwright_ingest_tests(report: &str) -> serde_json::Value {
         let (db, _dir) = test_db();
         let metadata = RunMetadata { branch: None, commit: None, ci_provider: None, framework: "playwright".to_string(), dirty: None };
@@ -1011,11 +1122,13 @@ mod tests {
             duration: 100.0,
             file_path: Some("src/a.test.ts".to_string()),
             error: None,
+            error_stack: None,
             retry_count: None,
             flaky: None,
             suite: None,
             line: None,
             variant: None,
+            package: None,
         }).unwrap();
 
         let summary = RunSummary { total: 1, passed: 1, failed: 0, skipped: 0, duration: 100.0 };

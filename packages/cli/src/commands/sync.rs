@@ -10,11 +10,11 @@ use crate::output::summary;
 /// Force sync all pending uploads. `retry_exhausted` re-queues uploads that ran
 /// out of retries first; `purge_exhausted` drops them and skips the sync.
 pub fn run(config: &Config, retry_exhausted: bool, purge_exhausted: bool) -> Result<()> {
-    let core = GafferCore::new(GafferConfig {
+    let core = GafferCore::open(GafferConfig {
         token: config.token.clone(),
         api_url: config.api_url.clone(),
         project_root: config.project_root.to_string_lossy().to_string(),
-    })
+    }, &config.db_path)
     .context("Failed to initialize gaffer")?;
 
     if purge_exhausted {

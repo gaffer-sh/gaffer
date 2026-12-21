@@ -17,8 +17,9 @@
 //!   - Nuxt aliases, only inside a Nuxt app (nearest ancestor with a
 //!     `nuxt.config.{ts,js,mjs}`): `~~/` and `@@/` resolve to that root,
 //!     `~/` and `@/` to its `app/` dir (Nuxt 4 srcDir) or the root
-//!   - Other bare specifiers (`react`, `@scope/pkg`) return None. tsconfig
-//!     `paths` are not read.
+//!   - Bare specifiers naming a `package.json` in the repo (`@scope/pkg`,
+//!     `@scope/pkg/sub`) resolve to that package's source entry or subpath
+//!   - Other bare specifiers (`react`) return None. tsconfig `paths` are not read.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -38,12 +39,18 @@ const NUXT_CONFIGS: &[&str] = &["nuxt.config.ts", "nuxt.config.js", "nuxt.config
 pub struct TypeScriptExtractor {
     /// Directory → its Nuxt root (`None` when not inside a Nuxt app).
     nuxt_roots: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
+    /// Workspace package name → its directory, built on the first bare specifier.
+    package_index: OnceLock<PackageIndex>,
 }
+
+/// Package name (from `package.json`) → the package's directory.
+type PackageIndex = HashMap<String, PathBuf>;
 
 impl TypeScriptExtractor {
     pub fn new() -> Self {
         Self {
             nuxt_roots: Mutex::new(HashMap::new()),
+            package_index: OnceLock::new(),
         }
     }
 
@@ -143,8 +150,11 @@ impl ImportExtractor for TypeScriptExtractor {
         let is_relative = specifier.starts_with("./") || specifier.starts_with("../");
         let is_absolute = specifier.starts_with('/');
         if !is_relative && !is_absolute {
-            let raw = self.expand_nuxt_alias(specifier, importing_file, project_root)?;
-            return try_resolve_path(&raw, project_root);
+            if let Some(raw) = self.expand_nuxt_alias(specifier, importing_file, project_root) {
+                return try_resolve_path(&raw, project_root);
+            }
+            let index = self.package_index.get_or_init(|| build_package_index(project_root));
+            return resolve_workspace_package(specifier, index, project_root);
         }
 
         let base = if is_absolute {
@@ -184,6 +194,71 @@ fn try_resolve_path(raw: &Path, project_root: &Path) -> Option<PathBuf> {
     }
 
     None
+}
+
+/// Every `package.json` with a `name` under `project_root`, skipping the walker's directories.
+fn build_package_index(project_root: &Path) -> PackageIndex {
+    let mut index = PackageIndex::new();
+    for entry in super::walker::walk(project_root) {
+        if !entry.file_type().is_file() || entry.file_name() != "package.json" {
+            continue;
+        }
+        let Some(dir) = entry.path().parent() else { continue };
+        if let Some(name) = read_manifest(dir).as_ref().and_then(|m| m["name"].as_str()) {
+            index.entry(name.to_string()).or_insert_with(|| dir.to_path_buf());
+        }
+    }
+    index
+}
+
+fn read_manifest(dir: &Path) -> Option<serde_json::Value> {
+    let path = dir.join("package.json");
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| eprintln!("[gaffer] graph: could not read {}: {}", path.display(), e))
+        .ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Resolve a bare specifier naming a package in this repository to a source file.
+/// The longest matching package name wins; what follows it is the subpath.
+fn resolve_workspace_package(specifier: &str, index: &PackageIndex, project_root: &Path) -> Option<PathBuf> {
+    let (name, dir) = index
+        .iter()
+        .filter(|(name, _)| {
+            specifier
+                .strip_prefix(name.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+        .max_by_key(|(name, _)| name.len())?;
+    let subpath = specifier[name.len()..].trim_start_matches('/');
+    let candidates: Vec<String> = if subpath.is_empty() {
+        package_entry_candidates(dir)
+    } else {
+        vec![format!("src/{subpath}"), subpath.to_string()]
+    };
+    candidates
+        .iter()
+        .find_map(|c| try_resolve_path(&dir.join(c), project_root))
+}
+
+/// Entry candidates in order: `source`, `src/index`, `index`, `exports["."]`, `module`, `main`.
+fn package_entry_candidates(dir: &Path) -> Vec<String> {
+    let manifest = read_manifest(dir).unwrap_or_default();
+    let dot = &manifest["exports"]["."];
+    let exports = manifest["exports"]
+        .as_str()
+        .or_else(|| dot.as_str())
+        .or_else(|| dot["import"].as_str())
+        .or_else(|| dot["default"].as_str());
+    let fields = [
+        manifest["source"].as_str(),
+        Some("src/index"),
+        Some("index"),
+        exports,
+        manifest["module"].as_str(),
+        manifest["main"].as_str(),
+    ];
+    fields.into_iter().flatten().map(str::to_string).collect()
 }
 
 /// Return the path made relative to `project_root` if it lives inside the tree.
@@ -505,5 +580,71 @@ mod tests {
         let importers = graph.reverse_reachable(Path::new("web/server/utils/auth.ts"), 1);
         assert!(importers.contains(Path::new("web/tests/unit/login.spec.ts")), "{importers:?}");
         assert!(importers.contains(Path::new("web/tests/unit/session.spec.ts")), "{importers:?}");
+    }
+
+    /// Two workspace packages: `app` imports `@acme/shared`, whose manifest
+    /// points at a built `dist/` file, as a real workspace package does.
+    fn workspace_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("packages/shared");
+        std::fs::create_dir_all(shared.join("src/constants")).unwrap();
+        std::fs::write(
+            shared.join("package.json"),
+            r#"{"name":"@acme/shared","exports":{".":{"import":"./dist/index.js"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(shared.join("src/index.ts"), "export * from './constants'\n").unwrap();
+        std::fs::write(shared.join("src/constants/index.ts"), "").unwrap();
+        let app = dir.path().join("apps/web/tests");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(dir.path().join("apps/web/package.json"), r#"{"name":"web"}"#).unwrap();
+        std::fs::write(app.join("a.spec.ts"), "import { x } from '@acme/shared'\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_workspace_package_to_its_source_entry() {
+        let dir = workspace_fixture();
+        let spec = dir.path().join("apps/web/tests/a.spec.ts");
+        let resolved = TypeScriptExtractor::new().resolve("@acme/shared", &spec, dir.path());
+        assert_eq!(resolved, Some(PathBuf::from("packages/shared/src/index.ts")));
+    }
+
+    #[test]
+    fn resolves_workspace_package_subpath() {
+        let dir = workspace_fixture();
+        let spec = dir.path().join("apps/web/tests/a.spec.ts");
+        let resolved = TypeScriptExtractor::new().resolve("@acme/shared/constants", &spec, dir.path());
+        assert_eq!(resolved, Some(PathBuf::from("packages/shared/src/constants/index.ts")));
+    }
+
+    #[test]
+    fn resolves_workspace_package_through_manifest_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("lib");
+        std::fs::create_dir_all(lib.join("out")).unwrap();
+        std::fs::write(lib.join("package.json"), r#"{"name":"lib","main":"out/main.js"}"#).unwrap();
+        std::fs::write(lib.join("out/main.js"), "").unwrap();
+        let from = dir.path().join("x.ts");
+        let resolved = TypeScriptExtractor::new().resolve("lib", &from, dir.path());
+        assert_eq!(resolved, Some(PathBuf::from("lib/out/main.js")));
+    }
+
+    #[test]
+    fn package_outside_the_repo_and_name_prefixes_give_no_edge() {
+        let dir = workspace_fixture();
+        let spec = dir.path().join("apps/web/tests/a.spec.ts");
+        let extractor = TypeScriptExtractor::new();
+        assert_eq!(extractor.resolve("react", &spec, dir.path()), None);
+        assert_eq!(extractor.resolve("@acme/shared-extra", &spec, dir.path()), None);
+        assert_eq!(extractor.resolve("@acme/shared/missing", &spec, dir.path()), None);
+    }
+
+    #[test]
+    fn graph_links_spec_to_workspace_package_files() {
+        let dir = workspace_fixture();
+        let (graph, _) = super::super::build_graph(dir.path());
+        let importers = graph.reverse_reachable(Path::new("packages/shared/src/constants/index.ts"), 3);
+        assert!(importers.contains(Path::new("apps/web/tests/a.spec.ts")), "{importers:?}");
     }
 }
