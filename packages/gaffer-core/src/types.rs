@@ -531,6 +531,53 @@ pub struct AffectedCommand {
     pub run_command: String,
 }
 
+/// What `--affected` would have selected for a full run, against the tests that failed in it (GAF-1057).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelectionAudit {
+    /// Every file changed against the merge-base with the default branch, uncommitted ones included.
+    pub changed_files: Vec<String>,
+    /// Test files selected; `None` when `--affected` would have run everything, so nothing could be missed.
+    pub selected: Option<usize>,
+    pub failed: usize,
+    /// Length of `missed_tests`.
+    pub missed: usize,
+    /// Failures outside `missed` because no file, crate or package could be found for them.
+    pub unplaced: usize,
+    /// Failed tests the selection leaves out, minus those labelled flaky or already failing.
+    pub missed_tests: Vec<MissedTest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissedTest {
+    pub name: String,
+    pub file: Option<String>,
+    /// `New`, or `Unknown` when no default-branch run says whether it failed before.
+    pub classification: FailureClassification,
+}
+
+/// Every stored audit in numbers, returned by `gaffer query selection`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectionReport {
+    pub runs_audited: usize,
+    /// Runs where a test failed and the selection left tests out: no other run can show a miss.
+    pub runs_that_could_miss: usize,
+    pub runs_with_miss: usize,
+    /// Sum of `SelectionAudit::unplaced`.
+    pub unplaced_tests: usize,
+    /// The runs with a miss, newest first.
+    pub misses: Vec<AuditedRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditedRun {
+    pub run_id: String,
+    pub branch: Option<String>,
+    pub commit_sha: Option<String>,
+    pub started_at: String,
+    #[serde(flatten)]
+    pub audit: SelectionAudit,
+}
+
 // =============================================================================
 // Cloud sync types
 // =============================================================================
@@ -552,6 +599,9 @@ pub struct SyncResult {
     /// Runs the server accepted and named a report for, so their labels can be fetched.
     #[serde(skip)]
     pub reports: Vec<SyncedReport>,
+    /// The run is in no store, so an upload that failed is never sent again.
+    #[serde(skip)]
+    pub unsaved: bool,
 }
 
 /// A synced local run and the server report it creates.

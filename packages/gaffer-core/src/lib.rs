@@ -54,6 +54,11 @@ impl GafferCore {
         })
     }
 
+    /// A store in memory, gone when the process ends, for a run whose own store cannot be used.
+    pub fn in_memory(config: GafferConfig) -> Result<Self, GafferError> {
+        Ok(GafferCore { db: Mutex::new(Database::open(Path::new(":memory:"))?), config })
+    }
+
     pub fn config(&self) -> &GafferConfig {
         &self.config
     }
@@ -125,6 +130,12 @@ impl GafferCore {
     pub fn mark_affected(&self, run_id: &str) -> Result<(), GafferError> {
         let db = self.lock_db()?;
         db.mark_run_affected(run_id)?;
+        Ok(())
+    }
+
+    pub fn record_selection_audit(&self, run_id: &str, audit: &SelectionAudit) -> Result<(), GafferError> {
+        let db = self.lock_db()?;
+        db.set_selection_audit(run_id, audit)?;
         Ok(())
     }
 
@@ -212,6 +223,7 @@ impl GafferCore {
                     dashboard_urls: Vec::new(),
                     unmarked: 0,
                     rate_limited: 0,
+                    unsaved: false,
                     reports: Vec::new(),
                 });
             }
@@ -387,6 +399,18 @@ impl GafferCore {
     ) -> Result<Vec<FailureSearchResult>, GafferError> {
         let db = self.lock_db()?;
         Ok(db.search_failures(pattern, limit)?)
+    }
+
+    /// How often `--affected` would have skipped a test that failed, over every audited run.
+    pub fn query_selection(&self) -> Result<SelectionReport, GafferError> {
+        let runs = self.lock_db()?.get_selection_audits()?;
+        Ok(SelectionReport {
+            runs_audited: runs.len(),
+            runs_that_could_miss: runs.iter().filter(|r| r.audit.selected.is_some() && r.audit.failed > 0).count(),
+            runs_with_miss: runs.iter().filter(|r| r.audit.missed > 0).count(),
+            unplaced_tests: runs.iter().map(|r| r.audit.unplaced).sum(),
+            misses: runs.into_iter().filter(|r| r.audit.missed > 0).collect(),
+        })
     }
 
     // -----------------------------------------------------------------------
@@ -1997,6 +2021,7 @@ mod tests {
             dashboard_urls: Vec::new(),
             unmarked: 0,
             rate_limited: 0,
+            unsaved: false,
             reports: vec![SyncedReport { run_id: run_id.into(), project_id: "prj_1".into(), project_name: None, report_id: "rpt_1".into() }],
         }
     }

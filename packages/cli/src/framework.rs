@@ -362,7 +362,7 @@ pub fn check_reporter(framework: &Framework) -> PatchResult {
         Framework::Vitest(config_path) => check_or_instruct_js(config_path, vitest_instructions),
         Framework::Playwright(config_path) => check_or_instruct_js(config_path, playwright_instructions),
         Framework::Pytest(pytest_config) => check_or_instruct_pytest(pytest_config),
-        Framework::Jest(config_path) => PatchResult::Instructions(jest_instructions(config_path)),
+        Framework::Jest(config_path) => check_or_instruct_jest(config_path),
         Framework::Go => PatchResult::Instructions(go_instructions()),
         Framework::Rspec => PatchResult::Instructions(rspec_instructions()),
         Framework::DotNet(_) => PatchResult::Instructions(dotnet_instructions()),
@@ -500,7 +500,7 @@ fn ci_job_for(framework: &Framework, ctx: &CiContext) -> Option<CiJob> {
         Framework::Pytest(_) => job(PYTHON_SETUP, format!("pytest --junitxml={junit}"), junit),
         Framework::Go => job(
             GO_SETUP,
-            format!("go install gotest.tools/gotestsum@latest && gotestsum --junitfile {junit} -- ./..."),
+            format!("go install gotest.tools/gotestsum@latest && gotestsum --junitfile {junit} -- -count=1 ./..."),
             junit,
         ),
         Framework::Rspec if ctx.rspec_junit => job(
@@ -674,6 +674,21 @@ fn add_dev(config_path: &Path) -> &'static str {
         .unwrap_or("pnpm add -D")
 }
 
+/// Check if Jest already runs jest-junit; if not, show instructions. In package.json only the
+/// `"jest"` key counts: jest-junit in `devDependencies` is installed, not configured.
+fn check_or_instruct_jest(config_path: &Path) -> PatchResult {
+    let content = std::fs::read_to_string(config_path).unwrap_or_default();
+    let config = if config_path.ends_with("package.json") {
+        serde_json::from_str::<serde_json::Value>(&content).map(|pkg| pkg["jest"].to_string()).unwrap_or_default()
+    } else {
+        content
+    };
+    if config.contains("jest-junit") {
+        return PatchResult::AlreadyConfigured { file: config_path.to_path_buf(), format: "JUnit" };
+    }
+    PatchResult::Instructions(jest_instructions(config_path))
+}
+
 /// The reporter options are plain JSON so the same lines fit `jest.config.*` and package.json's
 /// `"jest"` key. jest-junit's default names are Jest's own full names, which the JSON report
 /// gives too, so switching between the two keeps each test's history.
@@ -703,7 +718,7 @@ fn go_instructions() -> String {
          {sp}1. Install: go install gotest.tools/gotestsum@latest\n\
          {sp}   gotestsum's latest release needs a recent Go (1.24+). On an older Go, pin a release:\n\
          {sp}   go install gotest.tools/gotestsum@v1.12.3\n\
-         {sp}2. Run: gaffer test -- gotestsum --junitfile {path} -- ./...\n",
+         {sp}2. Run: gaffer test -- gotestsum --junitfile {path} -- -count=1 ./...\n",
         path = GAFFER_JUNIT_PATH,
         sp = "   ",
     )
@@ -1145,7 +1160,7 @@ mod tests {
         assert!(cargo.contains("gaffer test -- cargo nextest run --profile ci"), "{cargo}");
         let go = text(Framework::Go);
         assert!(go.contains("gotest.tools/gotestsum@v1.12.3"), "{go}");
-        assert!(go.contains("gaffer test -- gotestsum --junitfile .gaffer/reports/junit.xml -- ./..."), "{go}");
+        assert!(go.contains("gaffer test -- gotestsum --junitfile .gaffer/reports/junit.xml -- -count=1 ./..."), "{go}");
         assert!(text(Framework::Maven).contains("gaffer test -- mvn test"));
         let dir = temp_dir();
         assert!(text(Framework::Gradle(dir.path().join("build.gradle"))).contains("gaffer test -- gradle test"));
@@ -1326,6 +1341,22 @@ mod tests {
         let json = text.find("--json --outputFile=.gaffer/reports/").expect("names the built-in JSON reporter");
         assert!(json < text.find("jest-junit").unwrap(), "JSON reporter comes first");
         assert!(text.contains("Add to jest.config.js:"), "{text}");
+    }
+
+    /// GAF-1117: jest-junit counts as configured in Jest's config, not in `devDependencies` alone.
+    #[test]
+    fn jest_junit_already_configured_is_ready() {
+        let dir = temp_dir();
+        for (file, content, ready) in [
+            ("jest.config.js", "module.exports = { reporters: ['default', 'jest-junit'] }", true),
+            ("package.json", r#"{"jest": {"reporters": ["default", ["jest-junit", {}]]}}"#, true),
+            ("package.json", r#"{"devDependencies": {"jest-junit": "^17"}, "jest": {}}"#, false),
+        ] {
+            let config = dir.path().join(file);
+            fs::write(&config, content).unwrap();
+            let result = check_reporter(&Framework::Jest(config));
+            assert_eq!(matches!(result, PatchResult::AlreadyConfigured { format: "JUnit", .. }), ready, "{content}: {result:?}");
+        }
     }
 
     #[test]

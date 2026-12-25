@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use gaffer_core::parsers;
-use gaffer_core::types::{AffectedCommand, CoverageSummary, GafferConfig, RunMetadata, RunSummary, TestEvent, status};
+use gaffer_core::error::GafferError;
+use gaffer_core::types::{AffectedCommand, CiContext, CoverageSummary, GafferConfig, RunMetadata, RunReport, RunSummary, SyncResult, TestEvent, status};
 use gaffer_core::GafferCore;
 
-use crate::commands::affected_tests;
+use crate::commands::{affected_tests, selection_audit};
 use crate::config::Config;
 use crate::discovery;
 use crate::framework;
@@ -47,25 +48,92 @@ fn interrupt_run(core: &GafferCore, run_id: &str) {
     }
 }
 
+/// Start the run in `core`. Returns the run id.
+fn start_run(core: &GafferCore, metadata: &RunMetadata, affected: bool) -> Result<String, GafferError> {
+    let run_id = core.start_run(metadata.clone())?;
+    if affected {
+        core.mark_affected(&run_id)?;
+    }
+    Ok(run_id)
+}
+
+/// Start the run in memory after the store failed with `error`, so the tests still run, count and
+/// upload (GAF-1131).
+fn start_unsaved_run(config: GafferConfig, metadata: &RunMetadata, affected: bool, error: &GafferError) -> Result<(Arc<GafferCore>, String)> {
+    eprintln!("[gaffer] Warning: the results of this run are not saved to the local history: {error}");
+    let core = GafferCore::in_memory(config)?;
+    let run_id = start_run(&core, metadata, affected)?;
+    Ok((Arc::new(core), run_id))
+}
+
+/// What a finished run writes to the store.
+struct Results<'a> {
+    framework: &'a str,
+    tests: &'a [TestEvent],
+    /// Content and file name.
+    coverage: Option<&'a (String, String)>,
+    summary: RunSummary,
+    ci: CiContext,
+}
+
+/// Write `results` and end the run. Stops at the first store error: each one can wait
+/// seconds for a lock. A test or coverage value SQLite rejects costs only itself. The other calls
+/// write no value from a report, and there is no summary without `end_run_with_ci`, so any error
+/// of theirs is returned.
+fn record_run(core: &GafferCore, run_id: &str, results: &Results) -> Result<(RunReport, Option<CoverageSummary>), GafferError> {
+    if results.framework != "unknown" {
+        core.update_framework(run_id, results.framework)?;
+    }
+
+    let record_start = std::time::Instant::now();
+    for test in results.tests {
+        match core.record_test(run_id, test) {
+            Err(e) if e.is_store_failure() => return Err(e),
+            Err(e) => eprintln!("[gaffer] Warning: failed to record test: {}", e),
+            Ok(()) => {}
+        }
+    }
+    debug_timing!("[gaffer] Record tests: {} inserts in {:.1}ms", results.tests.len(), record_start.elapsed().as_secs_f64() * 1000.0);
+
+    let mut coverage = None;
+    if let Some((content, filename)) = results.coverage {
+        let cov_start = std::time::Instant::now();
+        match core.record_coverage(run_id, content, filename) {
+            Ok(cov) => coverage = Some(cov),
+            Err(e) if e.is_store_failure() => return Err(e),
+            Err(e) => eprintln!("[gaffer] Warning: failed to parse coverage: {}", e),
+        }
+        debug_timing!("[gaffer] Coverage: {:.1}ms", cov_start.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let end_run_start = std::time::Instant::now();
+    let report = core.end_run_with_ci(run_id, &results.summary, results.ci.clone())?;
+    debug_timing!("[gaffer] End run (finalize + intelligence + payload): {:.1}ms", end_run_start.elapsed().as_secs_f64() * 1000.0);
+    Ok((report, coverage))
+}
+
 /// `child_code` while a child runs; the Ctrl-C handler exits gaffer only outside that window.
 const CHILD_RUNNING: i32 = i32::MIN;
 
 /// Run the test commands as one run: spawn each child in turn, parse reports, store, analyze,
 /// print, sync. With `affected_root` (`--affected`), each command runs in `<affected_root>/<cwd>`
 /// after a stderr line naming it, and the run's framework is the first command's; otherwise
-/// only `argv` is used and the child runs in gaffer's own working directory.
+/// only `argv` is used and the child runs in gaffer's own working directory. `picked` names the
+/// files `--affected` changed and the test files it selected; `None` when that list is not whole.
 #[allow(clippy::too_many_arguments)]
-pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<&Path>, explicit_reports: &[String], format: &OutputFormat, show_errors: bool, compare: Option<&str>, fail_on: Option<&FailOn>, shard: Option<String>) -> Result<i32> {
+pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<&Path>, picked: Option<&[String]>, explicit_reports: &[String], format: &OutputFormat, show_errors: bool, compare: Option<&str>, fail_on: Option<&FailOn>, shard: Option<String>) -> Result<i32> {
     let Some(first) = commands.first() else {
         anyhow::bail!("No command provided. Usage: gaffer test -- <command>");
     };
     // Reports are looked for where each command ran, then up to `top` (see `written_reports`).
     let top = canonical(&git::repo_root(&config.project_root));
-    let here = canonical(&std::env::current_dir().unwrap_or_else(|_| config.project_root.clone()));
+    let here = reports_dir(&first.argv, canonical(&std::env::current_dir().unwrap_or_else(|_| config.project_root.clone())));
+    let run_dir = |c: &AffectedCommand| affected_root.map_or_else(|| here.clone(), |root| reports_dir(&c.argv, canonical(&root.join(&c.cwd))));
     let since = std::time::SystemTime::now();
     // Taken before the run starts, so a run waiting here is not left `running` by a Ctrl-C.
-    let lock = config.db_path.parent().and_then(|store| discovery::RunLock::acquire(store, affected_root.unwrap_or(&here)));
-    let mut others: Vec<PathBuf> = lock.as_ref().map(|l| l.others(since)).unwrap_or_default();
+    let lock = config.db_path.parent().and_then(|store| discovery::RunLock::acquire(store, affected_root.unwrap_or(&here), if affected_root.is_some() { &[] } else { &first.argv }));
+    // Runs already going are listed now: one can end before this run reads its reports.
+    let mut others: Vec<discovery::OtherRun> = lock.as_ref().map(|l| l.others(since)).unwrap_or_default();
     // 1. Detect git metadata
     let branch = git::detect_branch();
     let commit = git::detect_commit();
@@ -76,28 +144,25 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
     let tree_unknown = commit.is_some() && dirty.is_none();
 
     // 2. Initialize gaffer-core
-    let core = Arc::new(GafferCore::open(GafferConfig {
+    let core_config = || GafferConfig {
         token: config.token.clone(),
         api_url: config.api_url.clone(),
         project_root: config.project_root.to_string_lossy().to_string(),
-    }, &config.db_path)
-    .context("Failed to initialize gaffer")?);
+    };
 
     // 3. Create test run
-    let run_id = core
-        .start_run(RunMetadata {
-            branch,
-            commit,
-            ci_provider,
-            framework: "cli".to_string(),
-            dirty,
-        })
-        .context("Failed to start run")?;
-    if affected_root.is_some() {
-        if let Err(e) = core.mark_affected(&run_id) {
-            eprintln!("[gaffer] Warning: failed to mark the run as --affected: {}", e);
-        }
-    }
+    let metadata = RunMetadata {
+        branch,
+        commit,
+        ci_provider,
+        framework: "cli".to_string(),
+        dirty,
+    };
+    let affected = affected_root.is_some();
+    let opened = GafferCore::open(core_config(), &config.db_path)
+        .and_then(|core| start_run(&core, &metadata, affected).map(|run_id| (Arc::new(core), run_id)));
+    let saved = opened.is_ok();
+    let (core, run_id) = opened.or_else(|e| start_unsaved_run(core_config(), &metadata, affected, &e))?;
 
     // 4. Spawn child process
     // In JSON mode, redirect child stdout to stderr so only gaffer's JSON goes to stdout.
@@ -121,15 +186,17 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
     if let Err(e) = ctrlc::set_handler(move || {
         let code = code.load(Ordering::SeqCst);
         if flag.swap(true, Ordering::SeqCst) || code != CHILD_RUNNING {
-            if handler_core.try_interrupt_run(&handler_run_id) {
+            if saved && handler_core.try_interrupt_run(&handler_run_id) {
                 eprintln!("[gaffer] Interrupted: run recorded as interrupted");
             }
+            selection_audit::stop();
             // Pass on 128 + signal when the child died of this signal, as the main path does.
             std::process::exit(if code > 128 { code } else { 130 });
         }
     }) {
         eprintln!("[gaffer] Warning: could not install the Ctrl-C handler: {}", e);
     }
+    let audit = affected_root.is_none().then(|| selection_audit::start(&top));
     let start = std::time::Instant::now();
     // Read each command's reports before the next one runs: commands can share a report path,
     // such as nextest's `target/nextest/<profile>/junit.xml` in a Cargo workspace (GAF-1077).
@@ -144,15 +211,22 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
         if globs.is_empty() {
             return;
         }
-        let dir = affected_root.map_or_else(|| here.clone(), |root| canonical(&root.join(&command.cwd)));
-        let (searched, written) = written_reports(&dir, &top, &globs, run_start, &seen);
+        let dir = run_dir(command);
+        let (searched, mut written) = written_reports(&dir, &top, &globs, run_start, &seen);
         others.extend(lock.iter().flat_map(|l| l.others(since)));
+        let mut unsure = false;
+        if searched != dir {
+            // Read from above this run's folder, where any other run may have written too (GAF-1105).
+            if let Some(lock) = lock.as_ref().filter(|_| !others.is_empty()) {
+                (written, unsure) = own_reports(written, &dir, &top, &command.argv, &others, lock);
+            }
+            written = command_reports(written);
+        }
         if mixed.is_none() {
             mixed = written.iter().find_map(|(report, _)| other_run_holding(report, &dir, &others));
         }
         if searched != dir {
-            // Read from above this run's folder, where any other run may have written too (GAF-1105).
-            mixed = mixed.take().or_else(|| others.first().filter(|_| !written.is_empty()).cloned());
+            mixed = mixed.take().or_else(|| others.first().filter(|_| unsure).map(|o| o.dir.clone()));
             command_dirs.extend(written.iter().map(|(report, _)| (report.clone(), dir.clone())));
         }
         if affected_root.is_some() && !command.framework.is_empty() && !written.iter().any(|(p, c)| is_test_report(p, c)) {
@@ -167,7 +241,9 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
     let duration_ms = start.elapsed().as_millis() as f64;
 
     if was_interrupted {
-        interrupt_run(&core, &run_id);
+        if saved {
+            interrupt_run(&core, &run_id);
+        }
         return Ok(exit_code);
     }
 
@@ -179,8 +255,7 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
     let report_files: Vec<PathBuf> = reports.iter().map(|(path, _)| path.clone()).collect();
     debug_timing!("[gaffer] Discovery: {} files in {:.1}ms", report_files.len(), post_test_start.elapsed().as_secs_f64() * 1000.0);
     let short = commands.iter().find_map(|c| {
-        let dir = affected_root.map_or_else(|| here.clone(), |root| canonical(&root.join(&c.cwd)));
-        projects_without_report(&c.argv, &dir, &seen, &report_files).map(|(build, projects)| (c, build, projects))
+        projects_without_report(&c.argv, &run_dir(c), &seen, &report_files).map(|(build, projects)| (c, build, projects))
     });
     let partial = short.filter(|_| !report_files.is_empty());
     if report_files.is_empty() && matches!(format, OutputFormat::Human) {
@@ -202,11 +277,12 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
     // A trailing command run as the `--affected` fallback names no framework; take the report's.
     let mut framework = if affected_root.is_some() && !first.framework.is_empty() { first.framework.clone() } else { "unknown".to_string() };
     let mut coverage_file: Option<(String, String)> = None; // (content, filename)
-    let mut coverage_summary: Option<CoverageSummary> = None;
     let mut recognized_files = 0;
     let mut parse_failures: Vec<String> = Vec::new();
     let repo_root = git::repo_root(&config.project_root);
     let mut test_reports: Vec<(PathBuf, Option<String>, parsers::ParsedReport)> = Vec::new();
+    // Reports Jest or Vitest wrote: a run at the root collects the tests of the example projects below it too.
+    let mut jest_reports: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
     for (path, content) in reports {
         let path = &path;
@@ -230,6 +306,9 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
                     Ok(report) => {
                         if ci.shard.is_none() && report.framework == "playwright" {
                             ci.shard = playwright_shard(&content);
+                        }
+                        if matches!(report.framework.as_str(), "jest" | "vitest") || [r#"name="jest tests""#, r#"name="vitest tests""#].iter().any(|n| content.contains(n)) {
+                            jest_reports.insert(path.clone());
                         }
                         let package = test_package(path, &content, command_dirs.get(path).map(PathBuf::as_path), &top, &repo_root);
                         test_reports.push((path.clone(), package, report));
@@ -262,44 +341,42 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
             }
         }
     }
-    for (_, package, report) in without_junit_copies(test_reports) {
+    let read_test_report = !test_reports.is_empty();
+    let submodules = affected_tests::submodule_paths(&top);
+    let mut skipped_projects: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    // Left out of the counts, but still listed as failures: they can be why the runner exited non-zero.
+    let mut left_out_failures: Vec<TestEvent> = Vec::new();
+    for (path, package, report) in without_junit_copies(test_reports) {
         if framework == "unknown" {
             framework = report.framework.clone();
         }
-        all_tests.extend(report.tests.into_iter().map(|t| root_relative(t, package.as_deref(), &repo_root)));
+        let mut tests: Vec<TestEvent> = report.tests.into_iter().map(|t| root_relative(with_python_file(t, package.as_deref(), &repo_root), package.as_deref(), &repo_root)).collect();
+        if jest_reports.contains(&path) {
+            let dir = command_dirs.get(&path).map_or(affected_root.unwrap_or(&here), PathBuf::as_path);
+            let asked_for = |project: &str| {
+                let at = top.join(project);
+                path.starts_with(&at) || dir.starts_with(&at) || picked.is_none_or(|files| files.iter().any(|f| Path::new(f).starts_with(project)))
+                    || commands.iter().any(|c| names_project(&c.argv, project, &top, dir, &submodules))
+            };
+            tests.retain(|t| match t.file_path.as_deref().and_then(|f| skipped_project(f, &top, &submodules)).filter(|p| !asked_for(p)) {
+                Some(project) => {
+                    *skipped_projects.entry(project).or_default() += 1;
+                    if t.status == status::FAILED {
+                        left_out_failures.push(t.clone());
+                    }
+                    false
+                }
+                None => true,
+            });
+        }
+        all_tests.extend(tests);
     }
     debug_timing!("[gaffer] Parse: {} tests from {} files in {:.1}ms", all_tests.len(), report_files.len(), parse_start.elapsed().as_secs_f64() * 1000.0);
 
-    // 7. Update framework if detected from reports
-    if framework != "unknown" {
-        if let Err(e) = core.update_framework(&run_id, &framework) {
-            eprintln!("[gaffer] Warning: failed to update framework: {}", e);
-        }
-    }
-
-    // 8. Record tests
-    let record_start = std::time::Instant::now();
-    for test in &all_tests {
-        if let Err(e) = core.record_test(&run_id, test) {
-            eprintln!("[gaffer] Warning: failed to record test: {}", e);
-        }
-    }
-    debug_timing!("[gaffer] Record tests: {} inserts in {:.1}ms", all_tests.len(), record_start.elapsed().as_secs_f64() * 1000.0);
-
-    // 9. Record coverage if present
-    let cov_start = std::time::Instant::now();
-    if let Some((content, filename)) = &coverage_file {
-        match core.record_coverage(&run_id, content, filename) {
-            Ok(cov) => coverage_summary = Some(cov),
-            Err(e) => eprintln!("[gaffer] Warning: failed to parse coverage: {}", e),
-        }
-    }
-    if coverage_file.is_some() {
-        debug_timing!("[gaffer] Coverage: {:.1}ms", cov_start.elapsed().as_secs_f64() * 1000.0);
-    }
-
     // 10. Collect failures (always needed for JSON; used by --show-errors for human output)
-    let failures: Vec<&TestEvent> = all_tests.iter().filter(|t| t.status == status::FAILED).collect();
+    let mut failures: Vec<&TestEvent> = all_tests.iter().filter(|t| t.status == status::FAILED).collect();
+    let failed = failures.len() as i32;
+    failures.extend(&left_out_failures);
 
     let context_files: Vec<PathBuf> = if show_errors && !failures.is_empty() {
         discovery::discover_context_files(&config.project_root, run_start, &report_files)
@@ -307,9 +384,8 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
         Vec::new()
     };
 
-    // 11. Build summary and finalize
+    // 11. Build summary, record the run and finalize
     let passed = all_tests.iter().filter(|t| t.status == status::PASSED).count() as i32;
-    let failed = failures.len() as i32;
     let skipped = all_tests.len() as i32 - passed - failed;
     let run_summary = RunSummary {
         total: all_tests.len() as i32,
@@ -319,15 +395,19 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
         duration: duration_ms,
     };
 
-    let end_run_start = std::time::Instant::now();
-    let report = core
-        .end_run_with_ci(&run_id, &run_summary, ci)
-        .inspect_err(|_| fail_run(&core, &run_id))
-        .context("Failed to end run")?;
-    debug_timing!("[gaffer] End run (finalize + intelligence + payload): {:.1}ms", end_run_start.elapsed().as_secs_f64() * 1000.0);
+    let results = Results { framework: &framework, tests: &all_tests, coverage: coverage_file.as_ref(), summary: run_summary, ci };
+    // The saved half of a run that fails here stays `running` until the stale-run sweep.
+    let (core, run_id, saved, (report, coverage_summary)) = match record_run(&core, &run_id, &results) {
+        Ok(recorded) => (core, run_id, saved, recorded),
+        Err(e) => {
+            let (core, run_id) = start_unsaved_run(core_config(), &metadata, affected, &e)?;
+            let recorded = record_run(&core, &run_id, &results)?;
+            (core, run_id, false, recorded)
+        }
+    };
 
     let sync_result = match core.sync() {
-        Ok(result) => Some(result),
+        Ok(result) => Some(SyncResult { unsaved: !saved, ..result }),
         Err(e) => {
             eprintln!("[gaffer] Warning: sync failed: {}", e);
             None
@@ -339,10 +419,15 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
     let baseline_branch = compare
         .map(|s| s.to_string())
         .or_else(git::detect_default_branch);
+    let classified = if left_out_failures.is_empty() {
+        std::borrow::Cow::Borrowed(&all_tests[..])
+    } else {
+        std::borrow::Cow::Owned(all_tests.iter().chain(&left_out_failures).cloned().collect())
+    };
     let mut classification = core.classify_failures(
         &run_id,
         baseline_branch.as_deref(),
-        &all_tests,
+        &classified,
     );
     debug_timing!("[gaffer] Classification: {:.1}ms", classify_start.elapsed().as_secs_f64() * 1000.0);
     if tree_unknown && failed > 0 {
@@ -353,11 +438,17 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
     core.label_failures(&run_id, sync_result.as_ref(), &mut classification);
     debug_timing!("[gaffer] Server labels: {:.1}ms", label_start.elapsed().as_secs_f64() * 1000.0);
 
+    let audit_start = std::time::Instant::now();
+    let selection_audit = audit
+        .filter(|_| !classified.is_empty())
+        .and_then(|a| a.record(&core, &run_id, &classified, &classification, report.intelligence.as_ref()));
+    debug_timing!("[gaffer] Selection audit: {:.1}ms", audit_start.elapsed().as_secs_f64() * 1000.0);
+
     // 14. Compare against baseline branch if --compare is set, reading the failure labels.
     // Comparison is non-critical — the user's test results, sync, and exit code are all
     // independent. All error paths degrade to a warning + skip so the run completes normally.
     let comparison = if let Some(baseline_branch) = compare {
-        match core.compare_run(&run_id, &run_summary, baseline_branch, &classification) {
+        match core.compare_run(&run_id, &results.summary, baseline_branch, &classification) {
             Ok(Some(result)) => Some(result),
             Ok(None) => {
                 eprintln!(
@@ -377,7 +468,7 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
 
     debug_timing!("[gaffer] Total post-test: {:.1}ms", post_test_start.elapsed().as_secs_f64() * 1000.0);
 
-    let affected_no_results = matches!(format, OutputFormat::Human) && report.summary.total == 0 && affected_root.is_some();
+    let affected_no_results = matches!(format, OutputFormat::Human) && report.summary.total == 0 && left_out_failures.is_empty() && affected_root.is_some();
     let cargo_test_no_results = matches!(format, OutputFormat::Human) && report.summary.total == 0 && framework::is_cargo_test(&first.argv);
     let go_test_no_results = matches!(format, OutputFormat::Human) && report.summary.total == 0 && framework::is_go_test(&first.argv);
     let runner = commands.iter().find_map(|c| framework::runner_without_report(&c.argv)).filter(|_| report_files.is_empty());
@@ -410,7 +501,7 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
         OutputFormat::Human if runner_no_results => {
             summary::print_runner_no_results(runner.unwrap_or_default(), exit_code, sync_result.as_ref());
         }
-        OutputFormat::Human if exit_code != 0 && report.summary.total == 0 => {
+        OutputFormat::Human if exit_code != 0 && report.summary.total == 0 && left_out_failures.is_empty() => {
             summary::print_no_results(exit_code, sync_result.as_ref());
             if nextest_missing {
                 eprintln!("        cargo-nextest is not installed. Install it: cargo install cargo-nextest --locked");
@@ -421,12 +512,18 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
             summary::print_report(&report, exit_code, error_failures, &context_files, coverage_summary.as_ref(), sync_result.as_ref(), comparison.as_ref(), &classification);
         }
         OutputFormat::Json => {
-            if let Err(e) = json::print_json(&report, &failures, &context_files, coverage_summary.as_ref(), sync_result.as_ref(), comparison.as_ref(), &classification) {
+            if let Err(e) = json::print_json(&report, &failures, &context_files, coverage_summary.as_ref(), sync_result.as_ref(), comparison.as_ref(), &classification, selection_audit.as_ref()) {
                 eprintln!("[gaffer] Error: failed to serialize JSON output: {}", e);
             }
         }
     }
 
+    if !skipped_projects.is_empty() {
+        let tests: usize = skipped_projects.values().sum();
+        let projects: Vec<&str> = skipped_projects.keys().map(String::as_str).collect();
+        let failed_note = if left_out_failures.is_empty() { String::new() } else { format!(" ({} failed, listed as failures above)", left_out_failures.len()) };
+        eprintln!("\n[gaffer] Left out {tests} test(s){failed_note} of fixture, example or submodule projects: {}. To count them, run them from their own folder.", projects.join(", "));
+    }
     if !missing.is_empty() && !affected_no_results {
         eprintln!("\n[gaffer] These counts are missing the results of {}: it wrote no report.", missing.join(", "));
     }
@@ -465,6 +562,10 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
     // Printed after the summary so a "0 passed" is never read without its cause (GAF-536).
     for failure in &parse_failures {
         eprintln!("\n[gaffer] A report could not be parsed, so its tests are not included in this run: {}", failure);
+    }
+
+    if read_test_report && classified.is_empty() && skipped_projects.is_empty() && !affected_no_results {
+        eprintln!("\n[gaffer] The test report was read and lists no tests. If the command filters tests, the filter matched none.");
     }
 
     // Those notes already say why no report was read and how to get one; a missing --report file still gets its note.
@@ -688,15 +789,74 @@ fn canonical(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// The folder Gradle's `-p <dir>` names, from `dir`. `None` for any other command.
+fn gradle_project_dir(argv: &[String], dir: &Path) -> Option<PathBuf> {
+    argv.first().and_then(|a| Path::new(a).file_stem()).filter(|p| *p == "gradle" || *p == "gradlew")?;
+    let named = argv.iter().enumerate().skip(1).find_map(|(i, a)| match a.as_str() {
+        "-p" | "--project-dir" => argv.get(i + 1).map(String::as_str),
+        a => a.strip_prefix("--project-dir=").or_else(|| a.strip_prefix("-p").map(|d| d.trim_start_matches('='))),
+    });
+    named.map(|p| canonical(&dir.join(p))).filter(|p| p.is_dir())
+}
+
+/// The folder `argv`, run in `dir`, writes its reports below: `dir`, or the folder outside it that
+/// Gradle's `-p <dir>` names (`./gradlew -p .. test` in a subproject runs the whole build, GAF-1114).
+fn reports_dir(argv: &[String], dir: PathBuf) -> PathBuf {
+    gradle_project_dir(argv, &dir).filter(|p| !p.starts_with(&dir)).unwrap_or(dir)
+}
+
 /// The folder searched and the reports a command run in `dir` wrote: those below `dir`, else,
-/// when it wrote no test report there, those below `top` (nextest writes at the workspace root).
+/// when it wrote no test report there, all those below `top` (nextest writes at the workspace root),
+/// before [`command_reports`].
 fn written_reports(dir: &Path, top: &Path, globs: &[String], since: std::time::SystemTime, seen: &discovery::Snapshot) -> (PathBuf, Vec<(PathBuf, String)>) {
-    let find = |root: &Path| command_reports(discovery::changed_since(discovery::discover_reports(root, globs, since), seen).into_iter().filter_map(read_report).collect());
-    let here = find(dir);
+    let find = |root: &Path| discovery::changed_since(discovery::discover_reports(root, globs, since), seen).into_iter().filter_map(read_report).collect();
+    let here = command_reports(find(dir));
     if dir == top || !dir.starts_with(top) || here.iter().any(|(p, c)| is_test_report(p, c)) {
         return (dir.to_path_buf(), here);
     }
     (top.to_path_buf(), find(top))
+}
+
+/// True when `argv`, run in `dir`, names `report` as an output (`--junitxml=../out/a.xml`).
+fn names_report(dir: &Path, argv: &[String], report: &Path) -> bool {
+    argv.iter().any(|a| canonical(&dir.join(a.split_once('=').map_or(a.as_str(), |(_, value)| value))) == report)
+}
+
+/// `written`, reports found above `dir`, less those another run wrote, and whether one of the rest
+/// may still be another run's (GAF-1112). A report is the run's whose command names it, else the
+/// run's whose folder holds its test files; else one that a run which ended earlier claimed is that run's.
+fn own_reports(written: Vec<(PathBuf, String)>, dir: &Path, top: &Path, argv: &[String], others: &[discovery::OtherRun], lock: &discovery::RunLock) -> (Vec<(PathBuf, String)>, bool) {
+    let left_out = |report: &Path, other: &str| eprintln!("[gaffer] Left out {}: another gaffer test{other} wrote it.", report.display());
+    let (mut mine, mut unknown) = (Vec::new(), Vec::new());
+    for (path, content) in written {
+        let files: Vec<String> = parsers::parse_report(&path, &content).map(|r| r.tests.into_iter().filter_map(|t| t.file_path).collect()).unwrap_or_default();
+        // A runner writes a test's path from its own folder or from the repository root, or whole.
+        let holds_tests = |d: &Path| files.iter().any(|f| [d.join(f), top.join(f)].iter().any(|p| p.starts_with(d) && p.is_file()));
+        let named = (names_report(dir, argv, &path), others.iter().find(|o| names_report(&o.dir, &o.argv, &path)));
+        let held = || (holds_tests(dir), others.iter().find(|o| holds_tests(&o.dir)));
+        // A sign that points at both runs, or at neither, says nothing.
+        match if named.0 == named.1.is_some() { held() } else { named } {
+            (true, None) => mine.push((path, content)),
+            (false, Some(other)) => left_out(&path, &format!(" in {}", other.dir.display())),
+            _ => unknown.push((path, content)),
+        }
+    }
+    let paths = |reports: &[(PathBuf, String)]| -> Vec<PathBuf> { reports.iter().filter(|(p, c)| is_test_report(p, c)).map(|(p, _)| p.clone()).collect() };
+    let claimed = lock.claimed_by_others(&paths(&unknown));
+    // With every report claimed, one of them was claimed wrongly: this run's own is among them.
+    if !mine.is_empty() || paths(&unknown).len() > claimed.len() {
+        claimed.iter().for_each(|p| left_out(p, ""));
+        unknown.retain(|(p, _)| !claimed.contains(p));
+    }
+    // Several unknown reports can be two runs': claiming them could take the other run's from it.
+    let mut own = paths(&mine);
+    if own.is_empty() && paths(&unknown).len() == 1 {
+        own = paths(&unknown);
+    }
+    lock.claim(&own);
+    let unsure = !unknown.is_empty();
+    mine.extend(unknown);
+    (mine, unsure)
 }
 
 /// The build whose test counts [`projects_without_report`] can find short.
@@ -735,7 +895,8 @@ fn projects_without_report(argv: &[String], dir: &Path, seen: &discovery::Snapsh
 
 /// True when `argv`, run in `dir`, runs the tests of the project in `rel`: one of the build in `dir`
 /// (a Maven module its pom lists, a Gradle project of no other settings file's build), and for Gradle
-/// one whose task the command names when it names a project's task (`:alpha:test`).
+/// one whose task the command names when it names a project's task (`:alpha:test`), else one in the
+/// folder below `dir` that `-p` names (GAF-1133).
 fn runs_project(build: Build, argv: &[String], dir: &Path, rel: &Path) -> bool {
     if build == Build::Maven {
         return rel.as_os_str().is_empty() || affected_tests::in_maven_module(dir, rel);
@@ -749,14 +910,45 @@ fn runs_project(build: Build, argv: &[String], dir: &Path, rel: &Path) -> bool {
     let path = rel.to_string_lossy().replace(['/', '\\'], ":");
     let mut named = argv[1..].iter().filter(|a| !a.starts_with('-') && a.contains(':')).peekable();
     let named_project = |task: &String| task.trim_start_matches(':').rsplit_once(':').map_or("", |(p, _)| p) == path;
-    in_build && (named.peek().is_none() || named.any(named_project))
+    if named.peek().is_some() {
+        return in_build && named.any(named_project);
+    }
+    in_build && gradle_project_dir(argv, dir).is_none_or(|p| !p.starts_with(dir) || dir.join(rel).starts_with(p))
 }
 
 /// The folder of another run that holds `report` more closely than `dir`, the folder this run's
 /// command ran in: that run may have written it. A report in `dir` below another run's folder is ours.
-fn other_run_holding(report: &Path, dir: &Path, others: &[PathBuf]) -> Option<PathBuf> {
+fn other_run_holding(report: &Path, dir: &Path, others: &[discovery::OtherRun]) -> Option<PathBuf> {
     let mine = if report.starts_with(dir) { dir.components().count() } else { 0 };
-    others.iter().filter(|o| report.starts_with(o) && o.components().count() > mine).max_by_key(|o| o.components().count()).cloned()
+    others.iter().map(|o| &o.dir).filter(|o| report.starts_with(o) && o.components().count() > mine).max_by_key(|o| o.components().count()).cloned()
+}
+
+/// The fixture, example or submodule project that holds `file` (relative to `top`): the nearest folder
+/// above it that running everything skips and that holds a `package.json` or a test runner's config.
+fn skipped_project(file: &str, top: &Path, submodules: &[String]) -> Option<String> {
+    let file = Path::new(file);
+    // Outside the repository.
+    if file.is_absolute() {
+        return None;
+    }
+    let is_project = |d: &Path| d.join("package.json").is_file() || !framework::detect_frameworks(d).is_empty();
+    file.ancestors()
+        .skip(1)
+        .find(|d| affected_tests::skipped_in_fallback(&d.to_string_lossy(), submodules) && is_project(&top.join(d)))
+        .map(|d| d.to_string_lossy().replace('\\', "/"))
+}
+
+/// True when `argv`, run in `dir`, names `project` or a skipped folder above it (`npx jest examples`),
+/// or when `dir` is such a folder.
+fn names_project(argv: &[String], project: &str, top: &Path, dir: &Path, submodules: &[String]) -> bool {
+    // Anywhere in an argument (`--rootDir=examples/app`, `cd examples && npx jest`), but not inside a longer name (`jest.examples.js`).
+    let outside_name = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '-' | '_' | '.'));
+    let names = |arg: &str, folder: &str| arg.match_indices(folder).any(|(i, _)| outside_name(arg[..i].chars().next_back()) && outside_name(arg[i + folder.len()..].chars().next()));
+    Path::new(project)
+        .ancestors()
+        .filter(|d| affected_tests::skipped_in_fallback(&d.to_string_lossy(), submodules))
+        .filter_map(|d| top.join(d).strip_prefix(dir).ok().map(|d| d.to_string_lossy().into_owned()))
+        .any(|d| d.is_empty() || argv.iter().any(|a| names(a, &d)))
 }
 
 /// A test name without its `suite > ` prefix: JUnit files tests under their suite, Jest JSON does not.
@@ -832,10 +1024,54 @@ fn test_package(report: &Path, content: &str, command_dir: Option<&Path>, top: &
     if let Some(project) = relative.as_deref().and_then(|r| r.split_once("/build/test-results/")).map(|(p, _)| p) {
         return Some(project.to_string());
     }
+    if let Some(project) = trx_project(content, top) {
+        return Some(project);
+    }
     match command_dir {
         Some(dir) => report_package(top, &dir.join(report.file_name().unwrap_or_default())),
         None => report_package(repo_root, report),
     }
+}
+
+/// The .NET project folder a TRX's tests were built in, from the assembly path each names: with
+/// `--results-directory` the report's own folder is no project's (GAF-1113). `None` for any other
+/// report, an assembly outside a project folder, or a report of several projects' tests.
+fn trx_project(content: &str, top: &Path) -> Option<String> {
+    let assemblies: std::collections::HashSet<&str> =
+        content.split(r#"<TestMethod codeBase=""#).skip(1).filter_map(|rest| rest.split('"').next()).collect();
+    let projects: std::collections::HashSet<Option<String>> = assemblies.into_iter().map(|a| report_package(top, Path::new(&a.replace("&amp;", "&")))).collect();
+    let mut projects = projects.into_iter();
+    projects.next().flatten().filter(|_| projects.next().is_none())
+}
+
+/// `test` with the file its dotted Python classname names on disk, below `package` or the repository
+/// root. The parser guesses from the classname alone, where the dot of a folder `v1.2` looks like
+/// a folder break, and guesses nothing for a space or a hyphenated module (GAF-1134).
+fn with_python_file(mut test: TestEvent, package: Option<&str>, repo_root: &Path) -> TestEvent {
+    let dirs = [repo_root.join(package.unwrap_or_default()), repo_root.to_path_buf()];
+    if test.file_path.as_deref().is_some_and(|f| !f.ends_with(".py") || dirs.iter().any(|d| d.join(f).is_file())) {
+        return test;
+    }
+    let classname: Vec<&str> = test.suite.iter().flat_map(|s| s.split('.')).collect();
+    // An empty part is the `..` of a file outside the folder pytest started in.
+    if classname.iter().any(|part| part.is_empty()) {
+        return test;
+    }
+    let found = dirs.iter().find_map(|d| python_file(d, &classname)?.strip_prefix(d).ok().map(|f| f.to_string_lossy().replace('\\', "/")));
+    test.file_path = found.or(test.file_path);
+    test
+}
+
+/// The test module below `dir` that the leading parts of `classname` name; the parts after it are classes.
+fn python_file(dir: &Path, classname: &[&str]) -> Option<PathBuf> {
+    (1..=classname.len()).find_map(|n| {
+        let (name, rest) = (classname[..n].join("."), &classname[n..]);
+        let file = dir.join(format!("{name}.py"));
+        if (name.starts_with("test_") || name.ends_with("_test")) && file.is_file() {
+            return Some(file);
+        }
+        Some(dir.join(name)).filter(|d| d.is_dir()).and_then(|d| python_file(&d, rest))
+    })
 }
 
 /// Key `test` on its path from the repository root, so two packages' same-named tests stay two
@@ -895,6 +1131,20 @@ fn unshortened_relative(mut test: TestEvent, repo_root: &Path) -> TestEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GAF-1109: only a command that names the example's folder, or starts in it, asks for its tests.
+    #[test]
+    fn a_command_names_a_project_by_its_whole_folder_name() {
+        let named = |dir: &str, arg: &str| names_project(&["jest".to_string(), arg.to_string()], "examples/app", Path::new("/r"), &Path::new("/r").join(dir), &[]);
+        for arg in ["examples", "./examples/", "examples/app/b.test.js", "--rootDir=examples/app", "cd examples/app && npx jest"] {
+            assert!(named("", arg), "{arg}");
+        }
+        for arg in ["src", "--config=jest.examples.js", "examples-site", "my_examples"] {
+            assert!(!named("", arg), "{arg}");
+        }
+        assert!(named("examples", "src"), "started in the examples folder");
+        assert!(!named("packages/a", "src"));
+    }
 
     #[test]
     fn a_nested_report_roots_its_test_paths_at_the_project() {
@@ -1010,8 +1260,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
         let manifests = [
-            "Cargo.toml", "crates/core/Cargo.toml", "crates/mid/Cargo.toml", "svc/go.mod", "Core.Tests/Core.Tests.csproj",
-            "pom.xml", "core/pom.xml", "build.gradle", "app/build.gradle", "pkgs/alpha/pyproject.toml",
+            "Cargo.toml", "crates/core/Cargo.toml", "crates/mid/Cargo.toml", "svc/go.mod", "tests/Shop.Store.Tests/Shop.Store.Tests.csproj",
+            "pom.xml", "core/pom.xml", "build.gradle", "app/build.gradle", "pkgs/alpha/pyproject.toml", "pkgs/my-pkg/pyproject.toml",
             "package.json", "apps/web/package.json", "packages/shared/package.json",
         ];
         for m in manifests {
@@ -1019,16 +1269,17 @@ mod tests {
             std::fs::write(root.join(m), "").unwrap();
         }
         let nextest = "target/nextest/ci/junit.xml";
-        let trx = "Core.Tests/TestResults/a.trx";
+        let trx = "tests/Shop.Store.Tests/TestResults/a.trx";
         let alpha = "pkgs/alpha/.gaffer/reports/junit.xml";
+        let hyphen = "pkgs/my-pkg/.gaffer/reports/junit.xml";
         type Scenario<'a> = (&'a str, Option<&'a str>, &'a str);
-        let runners: [(&str, &str, &str, &[Scenario]); 11] = [
+        let runners: [(&str, &str, &str, &[Scenario]); 12] = [
             ("cargo nextest", "junit-nextest-panics.xml", "core-lib > text::tests::shout_trims",
                 &[(nextest, None, ""), (nextest, Some("crates/core"), ""), (nextest, Some("crates/mid"), "")]),
             ("gotestsum", "junit-gotestsum-subtests.xml", "example.com/shop/internal/cart > TestTotal/empty",
                 &[("junit.xml", None, ""), ("svc/junit.xml", None, "")]),
-            ("dotnet test", "trx/xunit-stacktrace.trx", "Core.Tests > Shop.Shared.SharedTests > Same_name",
-                &[(trx, None, ""), ("TestResults/a.trx", Some("Core.Tests"), "")]),
+            ("dotnet test", "trx/xunit-stacktrace.trx", "tests/Shop.Store.Tests > Shop.Shared.SharedTests > Same_name",
+                &[(trx, None, ""), ("TestResults/a.trx", Some("tests/Shop.Store.Tests"), ""), ("TestResults/a.trx", None, "")]),
             ("mvn test", "surefire-nested-division.xml", "core > com.example.MathTest > adds",
                 &[("core/target/surefire-reports/TEST-a.xml", None, "")]),
             ("gradle test", "surefire-nested-division.xml", "app > com.example.MathTest > adds",
@@ -1041,6 +1292,8 @@ mod tests {
                 &[(alpha, None, ""), (".gaffer/reports/junit.xml", Some("pkgs/alpha"), ""), (".gaffer/reports/junit.xml", None, "pkgs/alpha/")]),
             ("pytest xunit2", "pytest-junit-xunit2.xml", "pkgs/alpha/tests/test_checkout.py > pkgs.alpha.tests.test_checkout.TestCheckout > test_total",
                 &[(alpha, None, ""), (".gaffer/reports/junit.xml", Some("pkgs/alpha"), ""), (".gaffer/reports/junit.xml", None, "pkgs/alpha/")]),
+            ("pytest in a hyphenated folder", "pytest-junit-xunit2.xml", "pkgs/my-pkg/tests/test_checkout.py > pkgs.my-pkg.tests.test_checkout.TestCheckout > test_total",
+                &[(hyphen, None, ""), (".gaffer/reports/junit.xml", Some("pkgs/my-pkg"), ""), (".gaffer/reports/junit.xml", None, "pkgs/my-pkg/")]),
             ("jest", "jest-report.json", "tests/calculator.test.ts > Calculator add should add two positive numbers",
                 &[(".gaffer/reports/jest.json", None, ""), ("apps/web/.gaffer/reports/jest.json", None, "")]),
             ("vitest", "vitest-monorepo-root.json", "math adds",
@@ -1052,7 +1305,8 @@ mod tests {
             let content = std::fs::read_to_string(format!("{fixtures}/{fixture}"))
                 .unwrap()
                 .replace("/home/runner/work/project/", &absolute_root)
-                .replace("/work/p2/", &absolute_root);
+                .replace("/work/p2/", &absolute_root)
+                .replace("/work/proj/", &absolute_root);
             let names: Vec<Vec<(Option<String>, String)>> = scenarios
                 .iter()
                 .map(|(report, command_dir, started_in)| {

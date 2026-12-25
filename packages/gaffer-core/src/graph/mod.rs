@@ -3,7 +3,8 @@
 //! Builds a directed graph `file → imported_files` from source code, then
 //! answers "which files transitively import this changed file?" by BFS over
 //! the *reverse* adjacency. Test files in the visited set become affected
-//! tests with confidence 0.7 (vs 0.9 naming-convention, 0.3 directory-proximity).
+//! tests, ranked by distance: confidence 0.7 for a direct importer, less for each
+//! further hop (vs 0.9 naming-convention, 0.3 directory-proximity).
 //!
 //! # Library choice (v0.1)
 //!
@@ -30,8 +31,11 @@ mod walker;
 pub use go::GoExtractor;
 pub use python::PythonExtractor;
 pub use rust::{crate_tests as rust_crate_tests, has_inline_tests as has_inline_rust_tests, workspace_crates as rust_workspace_crates, RustExtractor};
-pub use typescript::TypeScriptExtractor;
+pub use typescript::{is_nuxt_auto_import, is_script, TypeScriptExtractor};
 pub use walker::{build_graph, source_extensions, walk_dirs};
+
+/// Graph node that stands for whatever an alias import gaffer cannot resolve points at.
+pub const UNRESOLVED_ALIAS: &str = "<unresolved alias>";
 
 /// Per-language import extractor. One impl per language family.
 pub trait ImportExtractor {
@@ -99,9 +103,14 @@ impl ImportGraph {
     }
 
     /// All files that transitively import `target`, up to `max_depth` hops.
-    /// Depth 1 = direct importers; depth 2 = importers-of-importers; etc.
-    /// `target` itself is not included in the result.
     pub fn reverse_reachable(&self, target: &Path, max_depth: usize) -> HashSet<PathBuf> {
+        self.importer_depths(target, max_depth).into_keys().collect()
+    }
+
+    /// Every file that transitively imports `target` within `max_depth` hops, with its shortest depth.
+    /// Depth 1 = direct importers; depth 2 = importers-of-importers; etc.
+    /// `target` itself is only included when an import cycle leads back to it.
+    pub fn importer_depths(&self, target: &Path, max_depth: usize) -> HashMap<PathBuf, usize> {
         // Match the canonicalization applied in add_edge so callers can pass
         // raw `Path::new("src/foo.ts")` and still hit edges that were stored
         // with normalized representation.
@@ -115,7 +124,7 @@ impl ImportGraph {
             }
         }
 
-        let mut visited: HashSet<PathBuf> = HashSet::new();
+        let mut visited: HashMap<PathBuf, usize> = HashMap::new();
         let mut queue: VecDeque<(&Path, usize)> = VecDeque::new();
         queue.push_back((target, 0));
 
@@ -125,7 +134,8 @@ impl ImportGraph {
             }
             if let Some(importers) = reverse.get(&node.to_path_buf()) {
                 for importer in importers {
-                    if visited.insert((*importer).clone()) {
+                    if !visited.contains_key(*importer) {
+                        visited.insert((*importer).clone(), depth + 1);
                         queue.push_back((importer.as_path(), depth + 1));
                     }
                 }
@@ -184,6 +194,19 @@ mod tests {
 
         let reachable = g.reverse_reachable(Path::new("b.ts"), 5);
         assert!(!reachable.contains(&PathBuf::from("b.ts")));
+    }
+
+    #[test]
+    fn importer_depths_gives_each_importer_its_shortest_depth() {
+        let mut g = ImportGraph::new();
+        // a.ts imports target.ts through b.ts -> c.ts and through d.ts.
+        for (from, to) in [("a.ts", "b.ts"), ("b.ts", "c.ts"), ("c.ts", "target.ts"), ("a.ts", "d.ts"), ("d.ts", "target.ts")] {
+            g.add_edge(PathBuf::from(from), PathBuf::from(to));
+        }
+
+        let depths = g.importer_depths(Path::new("target.ts"), usize::MAX);
+        let expected = [("c.ts", 1), ("d.ts", 1), ("b.ts", 2), ("a.ts", 2)];
+        assert_eq!(depths, expected.map(|(f, d)| (PathBuf::from(f), d)).into());
     }
 
     #[test]

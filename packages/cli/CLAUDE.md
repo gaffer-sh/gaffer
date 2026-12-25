@@ -2,7 +2,7 @@
 
 Rust binary crate. Source in `src/`. Built artifact at `target/release/gaffer`.
 
-The root `CLAUDE.md` already requires invoking the `rust` skill before editing any `.rs` file under this package — that still applies.
+Rust conventions for this package are in `.claude/rules/rust.md`.
 
 ## Build
 

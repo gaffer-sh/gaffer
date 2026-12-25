@@ -81,6 +81,14 @@ pub fn run(project_root: &Path, db_path: &Path, command: QueryCommand, pretty: b
                 print_json(&history, "test history")?;
             }
         }
+        QueryCommand::Selection => {
+            let report = core.query_selection().context("Failed to read the selection audits")?;
+            if pretty {
+                summary::print_selection(&report);
+            } else {
+                print_json(&report, "selection audits")?;
+            }
+        }
         QueryCommand::Failures { pattern, limit } => {
             let failures = core
                 .query_failures(&pattern, limit)

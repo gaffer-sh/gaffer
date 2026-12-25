@@ -393,6 +393,7 @@ pub fn try_sync(db: &Database, token: &str, api_url: Option<&str>) -> SyncResult
                 dashboard_urls: Vec::new(),
                 unmarked: 0,
                 rate_limited: 0,
+                unsaved: false,
                 reports: Vec::new(),
             };
         }
@@ -404,6 +405,7 @@ pub fn try_sync(db: &Database, token: &str, api_url: Option<&str>) -> SyncResult
         dashboard_urls: Vec::new(),
         unmarked: 0,
         rate_limited: 0,
+        unsaved: false,
         reports: Vec::new(),
     };
 

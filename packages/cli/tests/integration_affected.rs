@@ -355,6 +355,22 @@ fn affected_runs_the_trailing_command_in_the_start_folder() {
     assert_eq!(ran, ["/pkg-a -x"], "stderr: {stderr}");
 }
 
+/// GAF-1132: the command after `--` still runs alone, and stderr names the example test it may not run.
+#[cfg(unix)]
+#[test]
+fn affected_names_the_example_test_the_trailing_command_may_not_run() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("examples/shop")).unwrap();
+    for f in ["vitest.config.ts", "examples/shop/vitest.config.ts", "examples/shop/a.ts", "examples/shop/z.test.ts"] {
+        std::fs::write(dir.path().join(f), "").unwrap();
+    }
+    let (output, _) = run_affected(dir.path(), &["examples/shop/a.ts"], &["true"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(stderr.contains("`true` may not run these selected test files: examples/shop/z.test.ts."), "stderr: {stderr}");
+    assert!(stderr.contains("--affected (1/1) in .: true"), "stderr: {stderr}");
+}
+
 /// GAF-1069: mode `all` with no runner and no command exits 1 and names the fix.
 #[test]
 fn affected_with_nothing_to_run_everything_asks_for_the_command() {

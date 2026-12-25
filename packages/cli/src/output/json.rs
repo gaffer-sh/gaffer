@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use gaffer_core::types::{
     ClassificationResult, ComparisonResult, CoverageSummary, FailureClassification,
-    HealthScore, RunReport, SyncResult, TestEvent, TestIntelligence, Verdict,
+    HealthScore, RunReport, SelectionAudit, SyncResult, TestEvent, TestIntelligence, Verdict,
 };
 use serde::Serialize;
 
@@ -26,6 +26,8 @@ pub struct JsonOutput<'a> {
     pub context_files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classification: Option<ClassificationOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection_audit: Option<&'a SelectionAudit>,
 }
 
 #[derive(Serialize)]
@@ -60,6 +62,7 @@ pub struct FailureEntry<'a> {
 
 /// Serialize the full JSON output to stdout. Returns an error if serialization
 /// fails (e.g. NaN/Infinity in f64 fields from malformed test reports).
+#[allow(clippy::too_many_arguments)]
 pub fn print_json(
     report: &RunReport,
     failures: &[&TestEvent],
@@ -68,6 +71,7 @@ pub fn print_json(
     sync_result: Option<&SyncResult>,
     comparison: Option<&ComparisonResult>,
     classification: &ClassificationResult,
+    selection_audit: Option<&SelectionAudit>,
 ) -> Result<(), serde_json::Error> {
     let failure_entries: Vec<FailureEntry> = failures
         .iter()
@@ -117,6 +121,7 @@ pub fn print_json(
         comparison,
         context_files: context_strings,
         classification: classification_output,
+        selection_audit,
     };
 
     let json = serde_json::to_string(&output)?;

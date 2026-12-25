@@ -4,15 +4,15 @@
 //! 1. Naming convention (confidence 0.9): `src/auth.ts` → `src/auth.test.ts`;
 //!    0.85 in a mirrored tree such as `tests/unit/src/auth.test.ts`
 //! 2. Directory proximity (confidence 0.3): tests in sibling `__tests__/` directories
-//! 3. Import-graph reverse-reachability (confidence 0.7): test files that
-//!    transitively import the changed source. Opt-in via
+//! 3. Import-graph reverse-reachability (confidence 0.7 for a direct importer,
+//!    less for each further hop): test files that transitively import the changed source. Opt-in via
 //!    `find_affected_tests_with_graph` to avoid the per-call graph build cost
 //!    on the heuristic-only path.
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use crate::graph::{build_graph, has_inline_rust_tests, rust_crate_tests, rust_workspace_crates, ImportGraph};
+use crate::graph::{build_graph, has_inline_rust_tests, is_script, rust_crate_tests, rust_workspace_crates, ImportGraph, UNRESOLVED_ALIAS};
 use crate::types::{AffectedTest, AffectedTestSignal, AffectedTestsSignalCoverage};
 
 /// History-derived candidates for a single changed source file. Produced by a
@@ -65,7 +65,7 @@ impl HistorySignalProvider for NoHistoryProvider {
 }
 
 /// Confidence assigned to `coverage_history` hits. Lower than naming
-/// convention (0.9) and import graph (0.7) because the granularity is
+/// convention (0.9) and a direct import (0.7) because the granularity is
 /// test-run-level not test-case-level — a coverage report records "this
 /// run touched these lines" but doesn't slice down to which individual
 /// test case did the touching. For E2E it's still the only signal that
@@ -94,8 +94,20 @@ const TEST_SUFFIXES: &[&str] = &[
     "_test.py",
 ];
 
-/// Default confidence for graph-traversal-derived hits.
+/// Confidence of a test that imports the changed file directly; each further hop multiplies it by the decay.
 const GRAPH_CONFIDENCE: f64 = 0.7;
+const GRAPH_HOP_DECAY: f64 = 0.85;
+const GRAPH_CONFIDENCE_FLOOR: f64 = 0.3;
+
+/// Confidence of an import-graph hit `depth` hops from the changed file (1 = imports it directly).
+fn graph_confidence(depth: usize) -> f64 {
+    let hops = i32::try_from(depth.saturating_sub(1)).unwrap_or(i32::MAX);
+    (GRAPH_CONFIDENCE * GRAPH_HOP_DECAY.powi(hops)).max(GRAPH_CONFIDENCE_FLOOR)
+}
+
+/// Strategy of a test selected only because it imports, directly or not, through an alias gaffer
+/// cannot resolve: it may depend on any changed script.
+pub const UNRESOLVED_ALIAS_STRATEGY: &str = "unresolved_alias";
 
 /// A test in the same Rust crate as the changed file: the crate compiles as one unit.
 const SAME_CRATE_CONFIDENCE: f64 = 0.8;
@@ -151,7 +163,7 @@ pub fn find_affected_tests(project_root: &Path, changed_files: &[String]) -> Vec
 
 /// Like `find_affected_tests`, plus a third strategy: build an import graph
 /// of the project and include any test file that transitively imports a
-/// changed source file (BFS depth ≤ 3, confidence 0.7). Results are unioned
+/// changed source file (confidence falls with each hop). Results are unioned
 /// across all three strategies via noisy-OR on the per-test-file confidence.
 ///
 /// The graph build walks the project tree from scratch on every call.
@@ -320,34 +332,55 @@ fn apply_per_file_strategies(
 
 /// Strategy 3: import-graph reverse reachability. Filters the BFS
 /// frontier to test files, and Rust source files that hold inline tests.
+/// A test reachable from several changed files counts once, at its shortest depth.
 fn apply_graph_strategy(
     project_root: &Path,
     graph: &ImportGraph,
     changed_files: &[String],
     hits: &mut HashMap<String, Vec<AffectedTest>>,
 ) {
+    let mut nearest: HashMap<PathBuf, (usize, &String)> = HashMap::new();
     for source_file in changed_files {
         if is_test_file(source_file) {
             continue;
         }
-        let target = Path::new(source_file);
-        for importer in graph.reverse_reachable(target, usize::MAX) {
-            let importer_str = importer.to_string_lossy().to_string();
-            let is_test = is_test_file(&importer_str);
-            let inline_tests = !is_test
-                && importer_str.ends_with(".rs")
-                && std::fs::read_to_string(project_root.join(&importer)).is_ok_and(|s| has_inline_rust_tests(&s));
-            if !is_test && !inline_tests {
-                continue;
+        for (importer, depth) in graph.importer_depths(Path::new(source_file), usize::MAX) {
+            let hit = nearest.entry(importer).or_insert((depth, source_file));
+            if depth < hit.0 {
+                *hit = (depth, source_file);
             }
+        }
+    }
+    for (importer, (depth, source_file)) in nearest {
+        let importer_str = importer.to_string_lossy().to_string();
+        let is_test = is_test_file(&importer_str);
+        let inline_tests = !is_test
+            && importer_str.ends_with(".rs")
+            && std::fs::read_to_string(project_root.join(&importer)).is_ok_and(|s| has_inline_rust_tests(&s));
+        if !is_test && !inline_tests {
+            continue;
+        }
+        let t = AffectedTest {
+            test_file: importer_str,
+            confidence: graph_confidence(depth),
+            strategy: "import_graph".to_string(),
+            source_file: source_file.clone(),
+            signals: Vec::new(),
+        };
+        hits.entry(t.test_file.clone()).or_default().push(t);
+    }
+    let Some(source_file) = changed_files.iter().find(|f| !is_test_file(f) && is_script(f)) else { return };
+    for importer in graph.reverse_reachable(Path::new(UNRESOLVED_ALIAS), usize::MAX) {
+        let test_file = importer.to_string_lossy().to_string();
+        if is_test_file(&test_file) && !hits.contains_key(&test_file) {
             let t = AffectedTest {
-                test_file: importer_str,
-                confidence: GRAPH_CONFIDENCE,
-                strategy: "import_graph".to_string(),
+                test_file: test_file.clone(),
+                confidence: GRAPH_CONFIDENCE_FLOOR,
+                strategy: UNRESOLVED_ALIAS_STRATEGY.to_string(),
                 source_file: source_file.clone(),
                 signals: Vec::new(),
             };
-            hits.entry(t.test_file.clone()).or_default().push(t);
+            hits.insert(test_file, vec![t]);
         }
     }
 }
@@ -1249,6 +1282,69 @@ mod tests {
         assert_eq!(results.len(), 1, "got {results:?}");
         assert_eq!(results[0].test_file, "tests/page.test.ts");
         assert_eq!(results[0].strategy, "import_graph");
+    }
+
+    /// GAF-1055 AC1: the chain to the test passes through a Vue component.
+    #[test]
+    fn graph_strategy_follows_imports_through_a_vue_component() {
+        let dir = temp_dir();
+        let root = dir.path();
+        fs::write(root.join("a.ts"), "export const a = 1").unwrap();
+        fs::write(root.join("B.vue"), "<script setup lang=\"ts\">\nimport { a } from './a'\n</script>\n").unwrap();
+        fs::write(root.join("b.spec.ts"), "import B from './B.vue'\n").unwrap();
+
+        let affected = find_affected_tests_with_graph(root, &["a.ts".to_string()]);
+        let tests: Vec<&str> = affected.iter().map(|t| t.test_file.as_str()).collect();
+        assert_eq!(tests, ["b.spec.ts"]);
+    }
+
+    #[test]
+    fn graph_confidence_falls_with_each_hop_to_a_floor() {
+        assert_eq!(graph_confidence(1), 0.7);
+        assert!((graph_confidence(2) - 0.595).abs() < 1e-6);
+        assert!((graph_confidence(5) - 0.365404).abs() < 1e-6);
+        assert_eq!(graph_confidence(usize::MAX), GRAPH_CONFIDENCE_FLOOR);
+    }
+
+    /// `src/h1.ts` imports `src/h0.ts`, `src/h2.ts` imports `src/h1.ts` and so on up to 8. The test
+    /// `tests/<9 - i>.test.ts` imports `src/h<i>.ts`, so path order is the reverse of distance order.
+    fn import_chain(root: &Path) {
+        for dir in ["src", "tests"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("src/h0.ts"), "export const h = 0;").unwrap();
+        for i in 1..=8 {
+            fs::write(root.join(format!("src/h{i}.ts")), format!("export * from './h{}';", i - 1)).unwrap();
+        }
+        for i in 0..=8 {
+            fs::write(root.join(format!("tests/{}.test.ts", 9 - i)), format!("import {{ h }} from '../src/h{i}';")).unwrap();
+        }
+    }
+
+    #[test]
+    fn graph_strategy_selects_every_importer_and_lists_the_closest_first() {
+        let dir = temp_dir();
+        import_chain(dir.path());
+
+        let results = find_affected_tests_with_graph(dir.path(), &["src/h0.ts".to_string()]);
+        let files: Vec<&str> = results.iter().map(|t| t.test_file.as_str()).collect();
+        // Depths 7, 8 and 9 all sit on the floor, so those three fall back to path order.
+        let expected = [9, 8, 7, 6, 5, 4, 1, 2, 3].map(|n| format!("tests/{n}.test.ts"));
+        assert_eq!(files, expected);
+    }
+
+    #[test]
+    fn a_test_reachable_from_two_changed_files_takes_the_shorter_depth() {
+        let dir = temp_dir();
+        import_chain(dir.path());
+
+        // tests/6.test.ts imports h3 directly and h0 four hops away.
+        for changed in [["src/h0.ts", "src/h3.ts"], ["src/h3.ts", "src/h0.ts"]] {
+            let results = find_affected_tests_with_graph(dir.path(), &changed.map(String::from));
+            let hit = results.iter().find(|t| t.test_file == "tests/6.test.ts").unwrap();
+            assert!((hit.confidence - 0.7).abs() < 1e-6, "got {}", hit.confidence);
+            assert_eq!(hit.source_file, "src/h3.ts");
+        }
     }
 
     #[test]

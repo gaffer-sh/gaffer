@@ -4,10 +4,13 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::thread;
 
 use walkdir::{DirEntry, WalkDir};
 
+use super::typescript::vue_scripts;
 use super::{
     GoExtractor, ImportExtractor, ImportGraph, PythonExtractor, RustExtractor, TypeScriptExtractor,
 };
@@ -70,13 +73,13 @@ const SKIP_DIRS: &[&str] = &[
 /// that's lazy-built on first resolution call, so the bundle should
 /// outlive a single graph build but not be reused across project roots.
 struct Extractors {
-    extractors: Vec<Box<dyn ImportExtractor>>,
+    extractors: Vec<Box<dyn ImportExtractor + Sync>>,
     by_ext: HashMap<&'static str, usize>,
 }
 
 impl Extractors {
     fn new() -> Self {
-        let extractors: Vec<Box<dyn ImportExtractor>> = vec![
+        let extractors: Vec<Box<dyn ImportExtractor + Sync>> = vec![
             Box::new(TypeScriptExtractor::new()),
             Box::new(RustExtractor::new()),
             Box::new(PythonExtractor::new()),
@@ -91,7 +94,7 @@ impl Extractors {
         Self { extractors, by_ext }
     }
 
-    fn for_extension(&self, ext: &str) -> Option<&dyn ImportExtractor> {
+    fn for_extension(&self, ext: &str) -> Option<&(dyn ImportExtractor + Sync)> {
         self.by_ext.get(ext).map(|i| self.extractors[*i].as_ref())
     }
 }
@@ -99,49 +102,57 @@ impl Extractors {
 /// Build an import graph for the project rooted at `project_root`.
 /// Returns the graph plus a count of files scanned (for diagnostics).
 pub fn build_graph(project_root: &Path) -> (ImportGraph, usize) {
-    let mut graph = ImportGraph::new();
-    let mut scanned: usize = 0;
+    build_graph_on(project_root, thread::available_parallelism().map_or(1, usize::from))
+}
+
+fn build_graph_on(project_root: &Path, threads: usize) -> (ImportGraph, usize) {
     let extractors = Extractors::new();
+    let files: Vec<(PathBuf, &(dyn ImportExtractor + Sync))> = walk(project_root)
+        .filter(|entry| entry.file_type().is_file())
+        .filter_map(|entry| {
+            let extractor = extractors.for_extension(entry.path().extension()?.to_str()?)?;
+            Some((entry.into_path(), extractor))
+        })
+        .take(MAX_FILES)
+        .collect();
 
-    for entry in walk(project_root) {
-        if scanned >= MAX_FILES {
-            break;
+    let mut imports: Vec<io::Result<Vec<PathBuf>>> = files.iter().map(|_| Ok(Vec::new())).collect();
+    let chunk = files.len().div_ceil(threads).max(1);
+    thread::scope(|scope| {
+        for (files, imports) in files.chunks(chunk).zip(imports.chunks_mut(chunk)) {
+            scope.spawn(move || {
+                for ((path, extractor), found) in files.iter().zip(imports) {
+                    *found = imports_of(path, *extractor, project_root);
+                }
+            });
         }
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let ext = match path.extension().and_then(|e| e.to_str()) {
-            Some(e) => e,
-            None => continue,
-        };
-        let extractor = match extractors.for_extension(ext) {
-            Some(e) => e,
-            None => continue,
-        };
+    });
 
-        scanned += 1;
-        let rel = match path.strip_prefix(project_root) {
-            Ok(r) => r.to_path_buf(),
-            Err(_) => continue,
-        };
-
-        let source = match fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[gaffer] graph: skipping {}: {}", rel.display(), e);
-                continue;
+    let mut graph = ImportGraph::new();
+    for ((path, _), targets) in files.iter().zip(imports) {
+        let Ok(rel) = path.strip_prefix(project_root) else { continue };
+        match targets {
+            Ok(targets) => {
+                for target in targets {
+                    graph.add_edge(rel.to_path_buf(), target);
+                }
             }
-        };
-
-        for spec in extractor.extract_imports(&source) {
-            for target in extractor.resolve_many(&spec, path, project_root) {
-                graph.add_edge(rel.clone(), target);
-            }
+            Err(e) => eprintln!("[gaffer] graph: skipping {}: {}", rel.display(), e),
         }
     }
 
-    (graph, scanned)
+    (graph, files.len())
+}
+
+/// The project files `path` imports, relative to `project_root`.
+fn imports_of(path: &Path, extractor: &dyn ImportExtractor, project_root: &Path) -> io::Result<Vec<PathBuf>> {
+    let source = fs::read_to_string(path)?;
+    let source = if path.extension().is_some_and(|ext| ext == "vue") { vue_scripts(&source) } else { source };
+    Ok(extractor
+        .extract_imports(&source)
+        .iter()
+        .flat_map(|spec| extractor.resolve_many(spec, path, project_root))
+        .collect())
 }
 
 /// File extensions the import extractors handle.
@@ -218,6 +229,37 @@ mod tests {
         let reachable = graph.reverse_reachable(Path::new("src/c.ts"), 5);
         assert!(reachable.iter().any(|p| p.ends_with("a.ts")), "got {:?}", reachable);
         assert!(reachable.iter().any(|p| p.ends_with("b.ts")), "got {:?}", reachable);
+    }
+
+    /// GAF-1055 AC2: both script blocks give edges, the template around them does not.
+    #[test]
+    fn vue_script_blocks_give_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a.ts", "b.ts", "c.ts", "Child.vue"] {
+            fs::write(dir.path().join(f), "").unwrap();
+        }
+        fs::write(
+            dir.path().join("Page.vue"),
+            r#"<template>
+  <input accept="image/*">
+  <code>import c from './c'</code>
+</template>
+<script lang="ts">
+import a from './a'
+</script>
+<script setup lang="ts" generic="T extends Record<string, number>">
+import b from './b'
+import Child from './Child.vue'
+</script>
+"#,
+        )
+        .unwrap();
+
+        let (graph, _) = build_graph(dir.path());
+        for (file, imported) in [("a.ts", true), ("b.ts", true), ("Child.vue", true), ("c.ts", false)] {
+            let importers = graph.reverse_reachable(Path::new(file), 1);
+            assert_eq!(importers.contains(Path::new("Page.vue")), imported, "{file}");
+        }
     }
 
     #[test]
@@ -297,6 +339,43 @@ func TestThing(t *testing.T) { _ = utils.Thing }
             "expected svc_test.go in reachable, got {:?}",
             reachable,
         );
+    }
+
+    #[test]
+    fn threads_build_the_same_graph_as_one_thread() {
+        // Each language resolves through an index the first thread to need it builds.
+        let dir = tempfile::tempdir().unwrap();
+        let write = |rel: String, source: &str| {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, source).unwrap();
+        };
+        write("ts/shared/package.json".into(), r#"{"name": "@x/shared", "main": "index.ts"}"#);
+        write("ts/shared/index.ts".into(), "export const s = 1;");
+        write("rs/foo/Cargo.toml".into(), "[package]\nname = \"foo\"\nversion = \"0.1.0\"\n");
+        write("rs/foo/src/lib.rs".into(), "pub fn x() {}");
+        write("py/shop/__init__.py".into(), "");
+        write("py/shop/util.py".into(), "x = 1\n");
+        write("go/go.mod".into(), "module example.com/app\n\ngo 1.21\n");
+        write("go/utils/a.go".into(), "package utils\n");
+        for i in 0..10 {
+            write(format!("ts/app/t{i}.ts"), "import { s } from '@x/shared';\nimport { t } from './t0';");
+            write(format!("rs/bar/tests/t{i}.rs"), "use foo::x;");
+            write(format!("py/tests/test_{i}.py"), "from shop.util import x\n");
+            write(format!("go/svc/t{i}.go"), "package svc\n\nimport \"example.com/app/utils\"\n");
+        }
+        fs::write(dir.path().join("ts/app/not_utf8.ts"), [0xff, 0xfe]).unwrap();
+
+        let (one, scanned) = build_graph_on(dir.path(), 1);
+        assert_eq!(scanned, 46);
+        for target in ["ts/shared/index.ts", "rs/foo/src/lib.rs", "py/shop/util.py", "go/utils/a.go"] {
+            assert_eq!(one.reverse_reachable(Path::new(target), 1).len(), 10, "{target}");
+        }
+        for threads in [2, 7, 64] {
+            let (many, many_scanned) = build_graph_on(dir.path(), threads);
+            assert_eq!(many.forward, one.forward, "{threads} threads");
+            assert_eq!(many_scanned, scanned);
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ const MAX_ERROR_LENGTH: usize = 500;
 /// Two failures share a cluster when their errors match once stack frames, line numbers, ids,
 /// UUIDs and timestamps are stripped, so the same failure in two files clusters and
 /// `expected 1 to be +0` and `expected 3 to be 4` do not (GAF-1096). Failures with no error of
-/// their own (Go's `Failed` for a parent of a failed subtest) are grouped by file, else by suite.
+/// their own (Go's `Failed` for a bare `t.Fail()`) are grouped by file, else by suite.
 /// Clusters are sorted by count descending.
 pub fn cluster_failures(failures: &[FailedTest]) -> Vec<FailureCluster> {
     let mut clusters: Vec<FailureCluster> = Vec::new();

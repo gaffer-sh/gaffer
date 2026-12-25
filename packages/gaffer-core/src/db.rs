@@ -21,8 +21,8 @@ use rusqlite::{params, Connection};
 use std::path::Path;
 
 use crate::types::{
-    CoverageSummary, ExhaustedUpload, FailureSearchResult, PendingUpload, RecentRun, RunMetadata, RunStatus,
-    RunSummary, TestEvent, TestHistoryEntry, Verdict,
+    AuditedRun, CoverageSummary, ExhaustedUpload, FailureSearchResult, PendingUpload, RecentRun, RunMetadata, RunStatus,
+    RunSummary, SelectionAudit, TestEvent, TestHistoryEntry, Verdict,
 };
 
 // Internal types for intelligence queries — these don't cross the NAPI boundary.
@@ -63,6 +63,7 @@ const MIGRATION_007: &str = include_str!("migrations/007_test_variant.sql");
 const MIGRATION_008: &str = include_str!("migrations/008_error_stack.sql");
 const MIGRATION_009: &str = include_str!("migrations/009_run_affected.sql");
 const MIGRATION_010: &str = include_str!("migrations/010_test_package.sql");
+const MIGRATION_011: &str = include_str!("migrations/011_selection_audit.sql");
 
 /// How long a connection waits on another `gaffer` process's write lock before
 /// returning SQLITE_BUSY (two `gaffer test` runs in one checkout).
@@ -142,14 +143,25 @@ impl Database {
         }
     }
 
+    /// Take the store's write lock, held until the returned transaction ends.
+    pub fn write_lock(&self) -> Result<rusqlite::Transaction<'_>, rusqlite::Error> {
+        rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+    }
+
     fn set_up(&self) -> Result<(), rusqlite::Error> {
         // WAL mode allows concurrent readers (future: MCP server) + single writer (reporter)
         self.conn.pragma_update(None, "journal_mode", "WAL")?;
-        // CASCADE deletes require foreign_keys to be ON (SQLite has it off by default)
-        self.conn.pragma_update(None, "foreign_keys", "ON")?;
-        self.migrate()
+        // One transaction, so a second process waits for one commit, not for a turn between dozens (GAF-1118).
+        // The foreign_keys pragma is a no-op inside a transaction, so it is toggled around it.
+        self.conn.pragma_update(None, "foreign_keys", "OFF")?;
+        let tx = self.write_lock()?;
+        self.migrate()?;
+        tx.commit()?;
+        // CASCADE deletes require foreign_keys to be ON
+        self.conn.pragma_update(None, "foreign_keys", "ON")
     }
 
+    /// Call with foreign keys off: with them on, the `DROP TABLE` in 004 cascade-deletes every child row.
     fn migrate(&self) -> Result<(), rusqlite::Error> {
         // Always run 001 — it uses CREATE IF NOT EXISTS so it's idempotent
         self.conn.execute_batch(MIGRATION_001)?;
@@ -179,7 +191,7 @@ impl Database {
             self.apply_additive_migration(MIGRATION_003)?;
         }
         if version < 4 {
-            self.rebuild_test_runs(MIGRATION_004)?;
+            self.conn.execute_batch(MIGRATION_004)?;
         }
         if version < 5 {
             self.apply_additive_migration(MIGRATION_005)?;
@@ -198,6 +210,9 @@ impl Database {
         }
         if version < 10 {
             self.apply_additive_migration(MIGRATION_010)?;
+        }
+        if version < 11 {
+            self.apply_additive_migration(MIGRATION_011)?;
         }
 
         Ok(())
@@ -224,20 +239,6 @@ impl Database {
         Ok(())
     }
 
-    /// Run a migration that rebuilds `test_runs`, in one transaction with foreign keys
-    /// off: otherwise its `DROP TABLE` cascade-deletes every child row. The pragma is a
-    /// no-op inside a transaction, so it is toggled around it.
-    fn rebuild_test_runs(&self, migration: &str) -> Result<(), rusqlite::Error> {
-        self.conn.pragma_update(None, "foreign_keys", "OFF")?;
-        let result = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
-            .and_then(|tx| {
-                tx.execute_batch(migration)?;
-                tx.commit()
-            });
-        self.conn.pragma_update(None, "foreign_keys", "ON")?;
-        result
-    }
-
     /// Copy the runs of the store at `legacy` that this one lacks, with their test executions,
     /// coverage and pending uploads (GAF-1058). Run ids are UUIDs, so a second import copies
     /// nothing. `legacy` is only read. Returns how many runs were copied.
@@ -251,7 +252,7 @@ impl Database {
     }
 
     fn copy_legacy_runs(&self) -> Result<usize, rusqlite::Error> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self.write_lock()?;
         tx.execute_batch(
             "CREATE TEMP TABLE import_ids AS
              SELECT id FROM legacy.test_runs WHERE id NOT IN (SELECT id FROM main.test_runs)",
@@ -431,6 +432,29 @@ impl Database {
     pub fn mark_run_affected(&self, run_id: &str) -> Result<(), rusqlite::Error> {
         self.conn.execute("UPDATE test_runs SET affected = 1 WHERE id = ?1", params![run_id])?;
         Ok(())
+    }
+
+    pub fn set_selection_audit(&self, run_id: &str, audit: &SelectionAudit) -> Result<(), rusqlite::Error> {
+        let json = serde_json::to_string(audit).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        match self.conn.execute("UPDATE test_runs SET selection_audit = ?2 WHERE id = ?1", params![run_id, json])? {
+            0 => Err(rusqlite::Error::QueryReturnedNoRows),
+            _ => Ok(()),
+        }
+    }
+
+    /// Every run with a selection audit, newest first.
+    pub fn get_selection_audits(&self) -> Result<Vec<AuditedRun>, rusqlite::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, branch, commit_sha, started_at, selection_audit FROM test_runs
+             WHERE selection_audit IS NOT NULL ORDER BY started_at DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let json: String = row.get(4)?;
+            let audit = serde_json::from_str(&json)
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e)))?;
+            Ok(AuditedRun { run_id: row.get(0)?, branch: row.get(1)?, commit_sha: row.get(2)?, started_at: row.get(3)?, audit })
+        })?;
+        rows.collect()
     }
 
     /// Whether the run ran the whole suite (see [`WHOLE_RUNS`]).
@@ -1263,6 +1287,29 @@ mod tests {
         assert_eq!(stored[1].variant.as_deref(), Some("webkit"));
     }
 
+    /// A store written by CLI 0.14.0 (schema 10) opens, keeps its rows, and takes an audit.
+    #[test]
+    fn migration_011_adds_the_selection_audit_to_a_version_10_database_and_keeps_its_rows() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("data.db");
+        {
+            let db = Database::open(&path).unwrap();
+            db.insert_run("run-1", &sample_metadata(), "2026-02-22T10:00:00Z").unwrap();
+            db.insert_test("run-1", &sample_test("old", status::PASSED, 1.0)).unwrap();
+            db.conn
+                .execute_batch("ALTER TABLE test_runs DROP COLUMN selection_audit; DELETE FROM schema_version WHERE version >= 11;")
+                .unwrap();
+        }
+
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.get_test_executions_for_run("run-1").unwrap()[0].name, "old");
+        assert!(db.get_selection_audits().unwrap().is_empty());
+
+        let audit = SelectionAudit { changed_files: vec!["a.ts".into()], selected: None, failed: 0, missed: 0, unplaced: 0, missed_tests: Vec::new() };
+        db.set_selection_audit("run-1", &audit).unwrap();
+        assert_eq!(db.get_selection_audits().unwrap()[0].audit, audit);
+    }
+
     fn test_runs_columns(db: &Database) -> Vec<String> {
         let mut stmt = db.conn.prepare("SELECT name FROM pragma_table_info('test_runs')").unwrap();
         stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
@@ -1299,6 +1346,7 @@ mod tests {
         let mut expected = v3_columns;
         expected.push("dirty".to_string());
         expected.push("affected".to_string());
+        expected.push("selection_audit".to_string());
         assert_eq!(test_runs_columns(&db), expected);
 
         assert_eq!(get_run_row(&db, "done").0, "finished");
@@ -1310,7 +1358,7 @@ mod tests {
             .conn
             .query_row("SELECT MAX(version) FROM schema_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 10);
+        assert_eq!(version, 11);
         // Foreign keys are back on, so deleting a run still cascades.
         db.conn.execute("DELETE FROM test_runs WHERE id = 'done'", []).unwrap();
         assert_eq!(db.get_test_count("done").unwrap(), 0);
@@ -2513,5 +2561,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// GAF-1118: a second process opening the store gets no turn at the lock between the commits
+    /// of its creation, so on a slow disk many commits outlast its busy timeout.
+    #[test]
+    fn creating_a_store_commits_its_schema_once() {
+        let (db, _dir) = test_db();
+        let wal = std::fs::read(format!("{}-wal", db.conn.path().unwrap())).unwrap();
+        let be32 = |at: usize| u32::from_be_bytes(wal[at..at + 4].try_into().unwrap());
+
+        // https://www.sqlite.org/fileformat2.html#walformat: a commit's last frame has a non-zero size at byte 4.
+        let page_size = be32(8) as usize;
+        let commits = (32..wal.len()).step_by(24 + page_size).filter(|&frame| be32(frame + 4) != 0).count();
+        assert_eq!(commits, 1);
     }
 }

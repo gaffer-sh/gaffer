@@ -1,5 +1,6 @@
 //! `gaffer affected-tests --files <paths>` — map changed source files to relevant test specs.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -49,18 +50,33 @@ pub fn compute(
     };
     let submodules = submodule_paths(project_root);
     // A changed file that holds its own tests selects itself even in a skipped folder, as a changed test file does.
-    let found = found
-        .into_iter()
-        .filter(|t| changed.contains(&t.test_file) || !skipped_in_fallback(dir_of(&t.test_file), &submodules))
-        .collect();
+    let kept = |t: &AffectedTest| changed.contains(&t.test_file) || !skipped_in_fallback(dir_of(&t.test_file), &submodules);
+    // An unresolved alias says a test may depend on the change, so by itself it narrows nothing.
+    let known = |t: &AffectedTest| t.strategy != affected::UNRESOLVED_ALIAS_STRATEGY;
+    let only_examples = !changed.iter().any(|f| affected::is_test_file(f)) && !found.iter().any(|t| known(t) && kept(t));
+    // So does a test in the same example or fixture folder as the changed file it was found for.
+    let same_folder = |t: &AffectedTest| {
+        let folder = example_folder(dir_of(&t.test_file));
+        folder.is_some() && folder == example_folder(dir_of(&t.source_file))
+    };
+    let mut found: Vec<AffectedTest> = found.into_iter().filter(|t| kept(t) || same_folder(t)).collect();
+    // And every test of the example or fixture project that holds a changed source file.
+    for test in example_project_tests(project_root, &changed_example_projects(project_root, &changed)) {
+        if !found.iter().any(|t| t.test_file == test.test_file) {
+            found.push(test);
+        }
+    }
     let mut affected = with_changed_tests(found, &changed);
 
     let total_matches = affected.len();
     let degraded = !signals.unavailable.is_empty();
     let fallback = trigger(project_root, &changed, total_matches, degraded, changes.base_unavailable)
+        // A test outside the example or fixture folder may read the changed file by path, and no signal shows it.
+        .or_else(|| affected.iter().find(|t| known(t)).filter(|_| only_examples).map(|t| (FallbackReason::RunAllFile, Some(t.source_file.clone()))))
+        .or_else(|| (degraded && total_matches > 0 && !affected.iter().any(known)).then_some((FallbackReason::EmptyDegraded, None)))
         .or_else(|| no_runner(project_root, &affected));
     let (mode, commands) = match fallback {
-        Some(_) => (SelectionMode::All, run_all_commands(project_root, &changes.cwd, run_all)),
+        Some(_) => (SelectionMode::All, run_all_commands(project_root, &changes.cwd, run_all, &affected)),
         None if total_matches == 0 => (SelectionMode::None, Vec::new()),
         None => (SelectionMode::Selected, build_commands(project_root, &affected, false)),
     };
@@ -184,9 +200,6 @@ const TEST_DATA_DIRS: &[&str] = &[
     "testdata", "fixtures", "__fixtures__", "__snapshots__", "snapshots", "golden", "test", "tests", "__tests__",
 ];
 
-/// Source extensions beyond those the import extractors handle.
-const EXTRA_SOURCE_EXTENSIONS: &[&str] = &["vue"];
-
 /// The input files relative to the project root, `/`-separated, minus ignored files.
 fn changed_set(project_root: &Path, files: &[String]) -> Vec<String> {
     let root = project_root.to_string_lossy().replace('\\', "/");
@@ -233,7 +246,7 @@ fn is_run_all_file(path: &str, source_extensions: &[&str]) -> bool {
     let is_source = Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| source_extensions.contains(&e) || EXTRA_SOURCE_EXTENSIONS.contains(&e));
+        .is_some_and(|e| source_extensions.contains(&e));
     named || (!is_source && !affected::is_test_file(path))
 }
 
@@ -254,6 +267,11 @@ fn trigger(
     }
     if let Some(f) = changed.iter().find(|f| !project_root.join(f).exists()) {
         return Some((FallbackReason::DeletedFile, Some(f.clone())));
+    }
+    // Nuxt does not auto-import test files, so a changed one there still selects itself.
+    let auto_imported = |f: &String| gaffer_core::graph::is_nuxt_auto_import(&project_root.join(f), project_root);
+    if let Some(f) = changed.iter().find(|f| !affected::is_test_file(f) && auto_imported(f)) {
+        return Some((FallbackReason::RunAllFile, Some(f.clone())));
     }
     if total > RESULT_CAP {
         return Some((FallbackReason::Truncated, None));
@@ -293,9 +311,13 @@ fn with_changed_tests(found: Vec<AffectedTest>, changed: &[String]) -> Vec<Affec
 
 /// Mode `all`: `run_all` as one command in `cwd` (where the user started) when given, else
 /// every runner of every directory the import graph walks, each naming no files, minus the
-/// folders [`skipped_in_fallback`] names, which one stderr line lists.
-fn run_all_commands(project_root: &Path, cwd: &Path, run_all: &[String]) -> Vec<AffectedCommand> {
+/// folders [`skipped_in_fallback`] names, which one stderr line lists. A skipped folder
+/// that runs one of the `affected` tests is kept.
+fn run_all_commands(project_root: &Path, cwd: &Path, run_all: &[String], affected: &[AffectedTest]) -> Vec<AffectedCommand> {
     if !run_all.is_empty() {
+        if let Some(line) = not_covered_line(project_root, cwd, run_all, affected) {
+            eprintln!("{line}");
+        }
         return vec![AffectedCommand {
             cwd: cwd_string(cwd),
             framework: String::new(),
@@ -305,12 +327,14 @@ fn run_all_commands(project_root: &Path, cwd: &Path, run_all: &[String]) -> Vec<
     }
     let pkg_mgr = affected::detect_package_manager(project_root).to_string();
     let submodules = submodule_paths(project_root);
+    let runners = affected.iter().filter_map(|t| framework::runner_for(project_root, relative(project_root, &t.test_file)));
+    let kept: Vec<PathBuf> = runners.map(|(dir, _)| dir).collect();
     let mut commands: Vec<AffectedCommand> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     for dir in gaffer_core::graph::walk_dirs(project_root) {
         let rel = dir.strip_prefix(project_root).unwrap_or(&dir).to_path_buf();
         let frameworks = framework::detect_frameworks(&dir);
-        if !frameworks.is_empty() && skipped_in_fallback(&cwd_string(&rel), &submodules) {
+        if !frameworks.is_empty() && skipped_in_fallback(&cwd_string(&rel), &submodules) && !kept.contains(&rel) {
             skipped.push(cwd_string(&rel));
             continue;
         }
@@ -331,6 +355,68 @@ fn run_all_commands(project_root: &Path, cwd: &Path, run_all: &[String]) -> Vec<
     }
     commands.sort_by(|a, b| a.cwd.cmp(&b.cwd));
     commands
+}
+
+/// Most tests [`not_covered_line`] names one by one.
+const NAMED_TESTS: usize = 5;
+
+/// The stderr line for the `affected` tests that `run_all`, started in `cwd`, may not run: those of a
+/// project [`skipped_in_fallback`] names that does not hold `cwd`. `None` when there are none.
+fn not_covered_line(project_root: &Path, cwd: &Path, run_all: &[String], affected: &[AffectedTest]) -> Option<String> {
+    let submodules = submodule_paths(project_root);
+    let mut projects: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for test in affected {
+        let Some((dir, fw)) = framework::runner_for(project_root, relative(project_root, &test.test_file)) else { continue };
+        let project = cwd_string(&dir);
+        let below = dir.starts_with(cwd);
+        if skipped_in_fallback(&project, &submodules) && !cwd.starts_with(&dir) && !(below && collects_projects_below(&project_root.join(cwd), run_all, &fw)) {
+            projects.entry(project).or_default().push(&test.test_file);
+        }
+    }
+    let count: usize = projects.values().map(Vec::len).sum();
+    let tests = match count {
+        0 => return None,
+        1..=NAMED_TESTS => projects.values().flatten().copied().collect::<Vec<_>>().join(", "),
+        _ => format!("{count} in {}", projects.keys().map(String::as_str).collect::<Vec<_>>().join(", ")),
+    };
+    Some(format!(
+        "[gaffer] --affected: `{}` may not run these selected test files: {tests}. To run them, leave out the command: gaffer test --affected",
+        shell_line(run_all)
+    ))
+}
+
+/// Flags that change what Jest or Vitest prints or writes, not which tests it runs.
+const REPORT_FLAGS: &[&str] = &["--json", "--outputFile", "--reporter", "--reporters", "--ci", "--coverage", "--verbose", "--silent", "--runInBand"];
+
+/// Settings that can keep Jest or Vitest out of a folder, as they appear in a config file.
+const COLLECT_SETTINGS: &[&str] = &[
+    "IgnorePatterns", "testMatch", "testRegex", "roots", "rootDir", "projects", "preset", "include", "exclude", "dir:", "root:",
+    "workspace", "extends", "mergeConfig",
+];
+
+/// True only when `argv` in `dir` surely collects the tests of the projects below it: plain Jest or
+/// Vitest, the runner `fw` of those tests, with no filter and no config that narrows what it collects.
+fn collects_projects_below(dir: &Path, argv: &[String], fw: &framework::Framework) -> bool {
+    let runner = framework_name(fw);
+    let mut words = argv.iter().map(String::as_str).skip_while(|a| matches!(*a, "npx" | "pnpm" | "yarn" | "bunx" | "exec"));
+    if !matches!(fw, framework::Framework::Jest(_) | framework::Framework::Vitest(_)) || words.next() != Some(runner) {
+        return false;
+    }
+    let mut words = words.skip_while(|a| runner == "vitest" && *a == "run");
+    if !words.all(|a| REPORT_FLAGS.contains(&a.split(['=', '.']).next().unwrap_or(a))) {
+        return false;
+    }
+    let is_config = |name: &str| name == "package.json" || ["jest.config.", "vitest.config.", "vitest.workspace.", "vite.config."].iter().any(|p| name.starts_with(p));
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    // A module other than the runner's own may add a setting that this text does not show.
+    let loads_other = |line: &str| {
+        ["import", "require(", " from "].iter().any(|w| line.contains(w)) && !["vitest/config", "'jest'", "\"jest\""].iter().any(|m| line.contains(m))
+    };
+    entries.flatten().filter(|e| is_config(&e.file_name().to_string_lossy())).all(|e| {
+        std::fs::read_to_string(e.path()).is_ok_and(|text| {
+            !COLLECT_SETTINGS.iter().any(|s| text.contains(s)) && (e.file_name() == "package.json" || !text.lines().any(loads_other))
+        })
+    })
 }
 
 /// True when a `pom.xml` above `rel` lists it, or a folder above it, in its `<modules>`:
@@ -384,14 +470,65 @@ const NOT_A_SUITE: &[&str] = &["fixtures", "__fixtures__", "fixture", "testdata"
 
 /// True when the generated run-everything fallback skips `rel`, a folder relative to the root:
 /// a part of its path is in [`NOT_A_SUITE`], or it is a `submodules` path or lies inside one.
-fn skipped_in_fallback(rel: &str, submodules: &[String]) -> bool {
+pub(crate) fn skipped_in_fallback(rel: &str, submodules: &[String]) -> bool {
     let rel = rel.replace('\\', "/");
     rel.split('/').any(|part| NOT_A_SUITE.contains(&part))
         || submodules.iter().any(|s| rel == *s || rel.starts_with(&format!("{s}/")))
 }
 
+/// The outermost [`NOT_A_SUITE`] folder that `dir` (relative to the root) is in or is.
+fn example_folder(dir: &str) -> Option<&Path> {
+    let named = |d: &&Path| d.file_name().is_some_and(|name| NOT_A_SUITE.iter().any(|n| name == *n));
+    Path::new(dir).ancestors().filter(named).last()
+}
+
+/// The example or fixture project that `dir` is part of: the nearest folder that holds a runner, up to
+/// its [`example_folder`], else that folder. `None` outside them.
+fn example_project(project_root: &Path, dir: &str) -> Option<PathBuf> {
+    let folder = example_folder(dir)?;
+    let mut inside = Path::new(dir).ancestors().take_while(|d| d.starts_with(folder));
+    let with_runner = inside.find(|d| !framework::detect_frameworks(&project_root.join(d)).is_empty());
+    Some(with_runner.unwrap_or(folder).to_path_buf())
+}
+
+/// Each example or fixture project that holds a changed source file, with the first such file.
+/// `changed` comes from [`changed_set`], so it holds no ignored doc.
+fn changed_example_projects<'a>(project_root: &Path, changed: &'a [String]) -> BTreeMap<PathBuf, &'a str> {
+    let mut projects = BTreeMap::new();
+    for file in changed.iter().filter(|f| !affected::is_test_file(f) && project_root.join(f).is_file()) {
+        if let Some(project) = example_project(project_root, dir_of(file)) {
+            projects.entry(project).or_insert(file.as_str());
+        }
+    }
+    projects
+}
+
+/// Every test file of `projects`, minus those of a project nested in one, in path order.
+fn example_project_tests(project_root: &Path, projects: &BTreeMap<PathBuf, &str>) -> Vec<AffectedTest> {
+    let mut tests = Vec::new();
+    for (project, source_file) in projects {
+        for dir in gaffer_core::graph::walk_dirs(&project_root.join(project)) {
+            let rel = cwd_string(dir.strip_prefix(project_root).unwrap_or(&dir));
+            if example_project(project_root, &rel).as_ref() != Some(project) {
+                continue;
+            }
+            let files = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.path().is_file());
+            let paths = files.map(|e| format!("{rel}/{}", e.file_name().to_string_lossy()));
+            tests.extend(paths.filter(|p| affected::is_test_file(p)).map(|test_file| AffectedTest {
+                test_file,
+                confidence: 0.3,
+                strategy: "directory_proximity".into(),
+                source_file: source_file.to_string(),
+                signals: vec![AffectedTestSignal { strategy: "directory_proximity".into(), confidence: 0.3 }],
+            }));
+        }
+    }
+    tests.sort_by(|a, b| a.test_file.cmp(&b.test_file));
+    tests
+}
+
 /// The `path = <dir>` entries of `.gitmodules` at the root, `/`-separated; none when it is missing.
-fn submodule_paths(project_root: &Path) -> Vec<String> {
+pub(crate) fn submodule_paths(project_root: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(project_root.join(".gitmodules")) else {
         return Vec::new();
     };
@@ -1396,6 +1533,29 @@ mod tests {
         assert_eq!((result.selection.selected, result.selection.total), (RESULT_CAP, RESULT_CAP + 1));
     }
 
+    /// GAF-1055 AC3: Nuxt imports these files with no `import` statement, so the graph cannot see who uses them.
+    #[test]
+    fn a_change_in_a_nuxt_auto_import_folder_runs_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["pnpm-lock.yaml", "web/nuxt.config.ts", "web/vitest.config.ts", "lib/vitest.config.ts"] {
+            touch(dir.path(), f);
+        }
+        let folders = ["web/composables", "web/utils", "web/server/utils", "web/app/composables", "web/app/utils", "web/server/api", "lib/utils"];
+        for folder in folders {
+            touch(dir.path(), &format!("{folder}/a.ts"));
+            touch(dir.path(), &format!("{folder}/a.spec.ts"));
+        }
+        for folder in &folders[..5] {
+            let file = format!("{folder}/a.ts");
+            let result = select(dir.path(), &[&file]);
+            assert_eq!(fallback(&result), (SelectionMode::All, Some(FallbackReason::RunAllFile), Some(file.as_str())));
+            assert_eq!(mode_line(&result), format!("running everything: {file} changed"));
+        }
+        for file in ["web/server/api/a.ts", "lib/utils/a.ts", "web/utils/a.spec.ts"] {
+            assert_eq!(select(dir.path(), &[file]).selection.mode, SelectionMode::Selected, "{file}");
+        }
+    }
+
     #[test]
     fn an_empty_selection_while_signals_are_unavailable_runs_everything() {
         let dir = vitest_project();
@@ -1669,31 +1829,182 @@ mod tests {
         assert_eq!(tests(&["tests/fixtures/app/test_money.py"]), ["tests/fixtures/app/test_money.py"]);
     }
 
-    /// GAF-1098 AC1: a changed Rust file with inline tests in an example crate selects itself, alone or with others.
+    /// GAF-1110: a changed source file in an example or fixture folder runs the tests of its project. Changed
+    /// alone it runs everything too, as before: a test outside the folder may read the file by path.
     #[test]
-    fn an_inline_tested_file_in_an_example_crate_selects_itself() {
+    fn a_source_change_in_an_example_or_fixture_folder_runs_its_tests() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let files = [
-            ("Cargo.toml", "[workspace]\nmembers = [\"core\"]\nexclude = [\"examples/demo\"]\n"),
-            ("core/Cargo.toml", "[package]\nname = \"core\"\n"),
-            ("core/src/lib.rs", "pub fn f() {}\n#[cfg(test)]\nmod tests {}\n"),
-            ("examples/demo/Cargo.toml", "[package]\nname = \"demo\"\n\n[workspace]\n"),
-            ("examples/demo/src/lib.rs", "pub fn hi() {}\n#[cfg(test)]\nmod tests {}\n"),
-        ];
-        for (f, text) in files {
-            touch(root, f);
-            fs::write(root.join(f), text).unwrap();
+        for f in [
+            "pnpm-lock.yaml", "vitest.config.ts", "src/auth.ts", "src/auth.test.ts",
+            "examples/demo/vitest.config.ts", "examples/demo/README.md", "examples/demo/src/util.ts", "examples/demo/src/deep/page.test.ts", "examples/demo/test/app.test.ts",
+            "examples/demo/fixtures/site/vitest.config.ts", "examples/demo/fixtures/site/x.test.ts",
+            "examples/other/vitest.config.ts", "examples/other/o.test.ts",
+            "examples/mono/core/vitest.config.ts", "examples/mono/core/c.ts",
+            "examples/mono/web/vitest.config.ts", "examples/mono/web/w.test.ts", "tests/fixtures/app/sum.ts", "tests/fixtures/app/check.test.ts",
+            "lib/fixtures/users.ts",
+        ] {
+            touch(dir.path(), f);
         }
-        let got = |changed: &[&str]| {
-            let result = compute(root, &given(changed), true, &[]);
-            let commands: Vec<(String, String)> = result.commands.iter().map(|c| (c.cwd.clone(), c.run_command.clone())).collect();
-            (result.selection.mode, commands)
+        for (f, from) in [("examples/mono/web/w.test.ts", "../core/c"), ("tests/fixtures/app/check.test.ts", "../../../examples/mono/core/c")] {
+            fs::write(dir.path().join(f), format!("import '{from}'\n")).unwrap();
+        }
+        let demo = "examples/demo/src/deep/page.test.ts examples/demo/test/app.test.ts";
+        let with_auth = format!("src/auth.test.ts {demo}");
+        let (all, selected) = (SelectionMode::All, SelectionMode::Selected);
+        for (changed, mode, file, tests, cwds) in [
+            (&["examples/demo/src/util.ts"][..], all, Some("examples/demo/src/util.ts"), demo, ". examples/demo"),
+            // No test in the changed package; one beside it imports it, one in another fixture folder is not its test.
+            (&["examples/mono/core/c.ts"], all, Some("examples/mono/core/c.ts"), "examples/mono/web/w.test.ts", ". examples/mono/web"),
+            // No runner of its own: the one above runs it.
+            (&["tests/fixtures/app/sum.ts"], all, Some("tests/fixtures/app/sum.ts"), "tests/fixtures/app/check.test.ts", "."),
+            (&["src/auth.ts", "examples/demo/src/util.ts"], selected, None, &with_auth, ". examples/demo"),
+            (&["pnpm-lock.yaml", "examples/demo/src/util.ts"], all, Some("pnpm-lock.yaml"), demo, ". examples/demo"),
+            (&["lib/fixtures/users.ts"], all, None, "", "."),
+            (&["examples/demo/README.md"], SelectionMode::None, None, "", ""),
+        ] {
+            let result = compute(dir.path(), &given(changed), true, &[]);
+            let got: Vec<&str> = result.affected.iter().map(|t| t.test_file.as_str()).collect();
+            let got_cwds: Vec<&str> = result.commands.iter().map(|c| c.cwd.as_str()).collect();
+            assert_eq!((result.selection.mode, result.selection.fallback_file.as_deref()), (mode, file), "{changed:?}");
+            assert_eq!((got.join(" "), got_cwds.join(" ")), (tests.to_string(), cwds.to_string()), "{changed:?}");
+        }
+    }
+
+    /// GAF-1132 AC1: the tests of an example project that the command after `--` may not run are named.
+    #[test]
+    fn a_selected_example_test_the_given_command_may_not_run_is_named() {
+        const IGNORES: &str = r#"module.exports = {testPathIgnorePatterns: ["/node_modules/", "/examples/"]}"#;
+        let shop = "examples/shop/zeta.test.js";
+        for (config, cwd, command, named) in [
+            (IGNORES, "", "npx jest --json --outputFile=r.json", true),
+            // Only a plain runner surely collects the example; a script, a filter or another runner may not.
+            ("", "", "pnpm test", true),
+            ("", "", "npx jest src", true),
+            ("", "", "npx jest --testPathPattern=src", true),
+            ("", "", "npx vitest run", true),
+            ("", "src", "npx jest", true),
+            // The setting may sit in the file the config loads.
+            ("module.exports = require('./jest.base')", "", "npx jest", true),
+            ("export { default } from '@acme/jest-config'", "", "npx jest", true),
+            ("import type { Config } from 'jest'\nexport default {} satisfies Config", "", "npx jest", false),
+            ("", "", "npx jest", false),
+            ("", "", "npx jest --json --outputFile=r.json", false),
+            // Started in the example, the command is that project's own.
+            (IGNORES, "examples/shop", "npm test", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            for (f, text) in [
+                ("jest.config.js", config), ("src/a.js", ""), ("src/a.test.js", ""),
+                ("examples/shop/jest.config.js", ""), ("examples/shop/helper.js", ""), (shop, ""),
+            ] {
+                touch(dir.path(), f);
+                fs::write(dir.path().join(f), text).unwrap();
+            }
+            let argv: Vec<String> = command.split(' ').map(String::from).collect();
+            let affected = compute(dir.path(), &given(&["examples/shop/helper.js"]), true, &argv).affected;
+            let line = not_covered_line(dir.path(), Path::new(cwd), &argv, &affected);
+            let expected = format!("[gaffer] --affected: `{command}` may not run these selected test files: {shop}. To run them, leave out the command: gaffer test --affected");
+            assert_eq!(line, named.then_some(expected), "{command} in {cwd:?}");
+        }
+        let vitest = tempfile::tempdir().unwrap();
+        for f in ["vitest.config.ts", "examples/shop/vitest.config.ts", "examples/shop/a.test.ts"] {
+            touch(vitest.path(), f);
+        }
+        let line = |command: &str, tests: &[&str]| {
+            not_covered_line(vitest.path(), Path::new(""), &command.split(' ').map(String::from).collect::<Vec<_>>(), &tests_for(tests))
         };
-        let demo = ("examples/demo".to_string(), "cargo test".to_string());
-        let core = ("core".to_string(), "cargo test".to_string());
-        assert_eq!(got(&["examples/demo/src/lib.rs"]), (SelectionMode::Selected, vec![demo.clone()]));
-        assert_eq!(got(&["examples/demo/src/lib.rs", "core/src/lib.rs"]), (SelectionMode::Selected, vec![core, demo]));
+        assert_eq!(line("pnpm vitest run --reporter=json --outputFile.json=r.json", &["examples/shop/a.test.ts"]), None);
+        // Past a handful, the project and a count. A test of the repository's own suite is never named.
+        let many: Vec<String> = (0..6).map(|i| format!("examples/shop/{i}.test.ts")).chain(["src/a.test.ts".into()]).collect();
+        let many = line("make test", &many.iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
+        assert!(many.contains("may not run these selected test files: 6 in examples/shop. To run"), "{many}");
+    }
+
+    /// GAF-1130: `config` files, then a project whose tests import `src/money.ts` and `src/Price.vue`.
+    fn alias_project(config: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            ("package.json", r#"{"devDependencies": {"vitest": "^3"}}"#),
+            ("vitest.config.ts", ""),
+            ("src/money.ts", ""),
+            ("src/Price.vue", "<script setup>\nimport { fmt } from '@/money'\n</script>\n"),
+            ("tests/alias.spec.ts", "import { fmt } from '@/money'\n"),
+            ("tests/none.spec.ts", "import { it } from 'vitest'\nimport fs from 'fs'\nimport path from 'node:path'\n"),
+            ("tests/rel.spec.ts", "import { fmt } from '../src/money'\n"),
+            ("tests/vue.spec.ts", "import Price from '@/Price.vue'\n"),
+        ];
+        for (f, text) in files.iter().chain(config) {
+            touch(dir.path(), f);
+            fs::write(dir.path().join(f), text).unwrap();
+        }
+        dir
+    }
+
+    fn selected(root: &Path, changed: &str) -> (SelectionMode, Vec<String>) {
+        let result = compute(root, &given(&[changed]), true, &[]);
+        let mut tests: Vec<String> = result.affected.into_iter().map(|t| t.test_file).collect();
+        tests.sort();
+        (result.selection.mode, tests)
+    }
+
+    /// GAF-1130 AC1 to AC3.
+    #[test]
+    fn a_test_that_imports_through_a_tsconfig_path_alias_is_selected() {
+        const PATHS: &str = "{\n  // `@/*` is src\n  \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"], }, },\n}";
+        for config in [
+            &[("tsconfig.json", PATHS)][..],
+            &[("jsconfig.json", PATHS)],
+            &[("tsconfig.json", r#"{"extends": "./tsconfig.base"}"#), ("tsconfig.base.json", PATHS)],
+            &[
+                ("tsconfig.json", r#"{"files": [], "references": [{"path": "./tsconfig.node.json"}, {"path": "./tsconfig.vitest.json"}]}"#),
+                ("tsconfig.node.json", r#"{"extends": "@tsconfig/node22/tsconfig.json"}"#),
+                ("tsconfig.vitest.json", r#"{"extends": ["./tsconfig.app.json"]}"#),
+                ("tsconfig.app.json", PATHS),
+            ],
+            &[("tsconfig.json", r#"{"compilerOptions": {"baseUrl": "src", "paths": {"@/*": ["*"]}}}"#)],
+        ] {
+            let dir = alias_project(config);
+            let importers = ["tests/alias.spec.ts", "tests/rel.spec.ts", "tests/vue.spec.ts"].map(String::from).to_vec();
+            assert_eq!(selected(dir.path(), "src/money.ts"), (SelectionMode::Selected, importers), "{config:?}");
+            let importers = vec!["tests/vue.spec.ts".to_string()];
+            assert_eq!(selected(dir.path(), "src/Price.vue"), (SelectionMode::Selected, importers), "{config:?}");
+        }
+    }
+
+    /// GAF-1130 AC4: an alias no tsconfig declares never leaves the importing test out.
+    #[test]
+    fn a_test_that_imports_through_an_unknown_alias_is_never_left_out() {
+        let other_project = r#"{"references": [{"path": "./lib"}]}"#;
+        for config in [
+            &[][..],
+            &[("tsconfig.json", "not json")],
+            // Another project's alias is not this one's, though `lib/money.ts` exists.
+            &[("tsconfig.json", other_project), ("lib/tsconfig.json", r#"{"compilerOptions": {"paths": {"@/*": ["./*"]}}}"#), ("lib/money.ts", "")],
+        ] {
+            let dir = alias_project(config);
+            let importers = ["tests/alias.spec.ts", "tests/rel.spec.ts", "tests/vue.spec.ts"].map(String::from).to_vec();
+            assert_eq!(selected(dir.path(), "src/money.ts"), (SelectionMode::Selected, importers), "{config:?}");
+            // Nothing but unknown aliases may lead here, so everything still runs.
+            let result = compute(dir.path(), &given(&["src/Price.vue"]), true, &[]);
+            assert_eq!(fallback(&result), (SelectionMode::All, Some(FallbackReason::EmptyDegraded), None), "{config:?}");
+        }
+    }
+
+    /// GAF-1110: a changed file with no tests in it runs the inline tests of its example crate.
+    #[test]
+    fn a_source_change_in_an_example_crate_runs_its_inline_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        for (f, text) in [
+            ("examples/demo/Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("examples/demo/src/lib.rs", "mod util;\n#[cfg(test)]\nmod tests {}\n"),
+            ("examples/demo/src/util.rs", "pub fn f() {}\n"),
+        ] {
+            touch(dir.path(), f);
+            fs::write(dir.path().join(f), text).unwrap();
+        }
+        let result = compute(dir.path(), &given(&["examples/demo/src/util.rs"]), true, &[]);
+        assert_eq!((result.selection.mode, result.run_command.as_deref()), (SelectionMode::All, Some("cd examples/demo && cargo test")));
+        assert_eq!(result.affected[0].test_file, "examples/demo/src/lib.rs");
     }
 
     /// GAF-1095 AC5: Maven runs `mvn test` once, at the top pom.
@@ -1720,7 +2031,7 @@ mod tests {
         }
         fs::write(dir.path().join("settings.gradle"), "include 'app'\nincludeBuild('inc')\n").unwrap();
         let got: Vec<(String, String)> =
-            run_all_commands(dir.path(), Path::new(""), &[]).into_iter().map(|c| (c.cwd, c.run_command)).collect();
+            run_all_commands(dir.path(), Path::new(""), &[], &[]).into_iter().map(|c| (c.cwd, c.run_command)).collect();
         let want = [(".", "./gradlew cleanTest test --continue"), ("inc", "gradle cleanTest test --continue"), ("tools/t", "gradle cleanTest test --continue")];
         assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
     }

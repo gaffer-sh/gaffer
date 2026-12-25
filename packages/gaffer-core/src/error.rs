@@ -9,3 +9,11 @@ pub enum GafferError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
+
+impl GafferError {
+    /// The store itself failed (locked, full, damaged), so the next write would fail too. False
+    /// for one value or row that SQLite rejects.
+    pub fn is_store_failure(&self) -> bool {
+        matches!(self, GafferError::Database(rusqlite::Error::SqliteFailure(e, _)) if e.code != rusqlite::ErrorCode::ConstraintViolation)
+    }
+}

@@ -13,34 +13,71 @@
 //! Resolution rules (intra-project only):
 //!   - Relative specifiers (./ ../) resolve against the importing file's dir
 //!   - Specifiers without an extension try .ts/.tsx/.js/.jsx/.mjs in order,
-//!     plus /index.ts variants for directory imports
+//!     plus /index.ts variants for directory imports, then .vue
 //!   - Nuxt aliases, only inside a Nuxt app (nearest ancestor with a
 //!     `nuxt.config.{ts,js,mjs}`): `~~/` and `@@/` resolve to that root,
 //!     `~/` and `@/` to its `app/` dir (Nuxt 4 srcDir) or the root
 //!   - Bare specifiers naming a `package.json` in the repo (`@scope/pkg`,
 //!     `@scope/pkg/sub`) resolve to that package's source entry or subpath
-//!   - Other bare specifiers (`react`) return None. tsconfig `paths` are not read.
+//!   - `paths` and `baseUrl` of the nearest `tsconfig.json` (else `jsconfig.json`), of the files
+//!     it `extends` by path, and of its `references` in the same or a hidden folder
+//!   - Packages (`react`) give no edge. Any other specifier, such as an alias set only in the
+//!     Vite config, gives an edge to `UNRESOLVED_ALIAS`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::Regex;
 
-use super::ImportExtractor;
+use super::{ImportExtractor, UNRESOLVED_ALIAS};
 
 /// Resolution candidates tried in order for an extension-less import.
 /// Must stay in sync with `extensions()` below — anything we walk is also
-/// something `./foo` should be allowed to resolve to.
+/// something `./foo` should be allowed to resolve to. `.vue` is tried last,
+/// after a directory index: Nuxt resolves it, plain Vite does not.
 const RESOLVE_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"];
 
 const NUXT_CONFIGS: &[&str] = &["nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"];
+
+/// Folders of a Nuxt app whose files Nuxt imports with no `import` statement: `composables/` and
+/// `utils/` in the root or its `app/` dir (Nuxt 4 srcDir), and the server's `utils/`.
+const NUXT_AUTO_IMPORT_DIRS: &[&str] = &["composables", "utils", "app/composables", "app/utils", "server/utils"];
+
+const SCRIPT_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "vue"];
+
+/// Node modules that can be imported without the `node:` prefix.
+const NODE_BUILTINS: &[&str] = &[
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
+    "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+    "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream", "string_decoder",
+    "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib",
+    "assert/strict", "dns/promises", "fs/promises", "inspector/promises", "path/posix", "path/win32", "readline/promises",
+    "stream/consumers", "stream/promises", "stream/web", "timers/promises", "util/types",
+];
+
+/// The files [`read_folder_config`] reads.
+const CONFIG_FILES: &[&str] = &["package.json", "tsconfig.json", "jsconfig.json"];
+
+const DEPENDENCY_FIELDS: &[&str] = &["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
 
 pub struct TypeScriptExtractor {
     /// Directory → its Nuxt root (`None` when not inside a Nuxt app).
     nuxt_roots: Mutex<HashMap<PathBuf, Option<PathBuf>>>,
     /// Workspace package name → its directory, built on the first bare specifier.
     package_index: OnceLock<PackageIndex>,
+    /// Directory → what the config files above it declare.
+    folder_configs: Mutex<HashMap<PathBuf, Arc<FolderConfig>>>,
+}
+
+/// What a file's own folder and the ones above it declare about bare specifiers.
+#[derive(Default)]
+struct FolderConfig {
+    /// tsconfig `paths`: pattern → its targets, as absolute paths that keep the `*`.
+    aliases: Vec<(String, Vec<PathBuf>)>,
+    base_urls: Vec<PathBuf>,
+    /// Dependencies of every `package.json` up to the project root.
+    dependencies: HashSet<String>,
 }
 
 /// Package name (from `package.json`) → the package's directory.
@@ -51,6 +88,7 @@ impl TypeScriptExtractor {
         Self {
             nuxt_roots: Mutex::new(HashMap::new()),
             package_index: OnceLock::new(),
+            folder_configs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -86,6 +124,161 @@ impl TypeScriptExtractor {
         let base = if src_dir && app.is_dir() { app } else { root };
         Some(base.join(rest))
     }
+
+    fn folder_config(&self, dir: &Path, project_root: &Path) -> Arc<FolderConfig> {
+        // A folder with no config file shares its parent's.
+        let declares = |d: &&Path| CONFIG_FILES.iter().any(|f| d.join(f).is_file());
+        let Ok(mut cache) = self.folder_configs.lock() else { return Arc::default() };
+        if let Some(hit) = cache.get(dir) {
+            return hit.clone();
+        }
+        let owner = dir.ancestors().take_while(|d| d.starts_with(project_root)).find(declares).unwrap_or(project_root);
+        let config = cache.get(owner).cloned().unwrap_or_else(|| Arc::new(read_folder_config(owner, project_root)));
+        cache.insert(owner.to_path_buf(), config.clone());
+        cache.insert(dir.to_path_buf(), config.clone());
+        config
+    }
+
+    /// Every project file a bare specifier may name. All of them, because the configs can disagree
+    /// and an extra edge only selects an extra test.
+    fn resolve_bare(&self, specifier: &str, importing_file: &Path, project_root: &Path) -> Vec<PathBuf> {
+        let Some(dir) = importing_file.parent() else { return Vec::new() };
+        let config = self.folder_config(dir, project_root);
+        let nuxt = self.expand_nuxt_alias(specifier, importing_file, project_root);
+        let aliased = config.aliases.iter().flat_map(|(pattern, targets)| expand_alias(specifier, pattern, targets));
+        let from_base_url = config.base_urls.iter().map(|base| base.join(specifier));
+        let index = self.package_index.get_or_init(|| build_package_index(project_root));
+        nuxt.into_iter()
+            .chain(aliased)
+            .chain(from_base_url)
+            .filter_map(|raw| try_resolve_path(&raw, project_root))
+            .chain(resolve_workspace_package(specifier, index, project_root))
+            .collect()
+    }
+
+    /// True when `specifier` names a package, a Node module or a scheme (`node:fs`, `virtual:x`), not an alias.
+    fn is_package(&self, specifier: &str, importing_file: &Path, project_root: &Path) -> bool {
+        let name_parts = if specifier.starts_with('@') { 2 } else { 1 };
+        let name = specifier.split('/').take(name_parts).collect::<Vec<_>>().join("/");
+        let Some(dir) = importing_file.parent() else { return false };
+        specifier.contains(':')
+            || NODE_BUILTINS.contains(&specifier)
+            || self.folder_config(dir, project_root).dependencies.contains(&name)
+            || self.package_index.get_or_init(|| build_package_index(project_root)).contains_key(&name)
+            || dir.ancestors().take_while(|d| d.starts_with(project_root)).any(|d| d.join("node_modules").join(&name).is_dir())
+    }
+}
+
+/// `targets` with the part of `specifier` that the `*` of `pattern` matches filled in; none when it does not match.
+fn expand_alias(specifier: &str, pattern: &str, targets: &[PathBuf]) -> Vec<PathBuf> {
+    let (prefix, suffix) = pattern.split_once('*').unwrap_or((pattern, ""));
+    let Some(rest) = specifier.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix)) else {
+        return Vec::new();
+    };
+    if !pattern.contains('*') && !rest.is_empty() {
+        return Vec::new();
+    }
+    targets.iter().map(|t| PathBuf::from(t.to_string_lossy().replace('*', rest))).collect()
+}
+
+fn read_folder_config(dir: &Path, project_root: &Path) -> FolderConfig {
+    let mut config = FolderConfig::default();
+    let folders = || dir.ancestors().take_while(|d| d.starts_with(project_root));
+    for manifest in folders().filter(|d| d.join("package.json").is_file()).filter_map(read_manifest) {
+        for field in DEPENDENCY_FIELDS {
+            config.dependencies.extend(manifest[field].as_object().into_iter().flat_map(|deps| deps.keys().cloned()));
+        }
+    }
+    let Some(entry) = folders().flat_map(|d| [d.join("tsconfig.json"), d.join("jsconfig.json")]).find(|f| f.is_file()) else {
+        return config;
+    };
+    let files = read_tsconfigs(&entry);
+    let own_base = |dir: &Path, json: &serde_json::Value| json["compilerOptions"]["baseUrl"].as_str().map(|b| dir.join(b));
+    config.base_urls = files.iter().filter_map(|(dir, json)| own_base(dir, json)).collect();
+    for (dir, json) in &files {
+        let mut bases = config.base_urls.clone();
+        if own_base(dir, json).is_none() {
+            bases.push(dir.clone());
+        }
+        for (pattern, targets) in json["compilerOptions"]["paths"].as_object().into_iter().flatten() {
+            let targets = targets.as_array().into_iter().flatten().filter_map(|t| t.as_str());
+            let paths = targets.flat_map(|t| bases.iter().map(move |base| base.join(t))).collect();
+            let alias = (pattern.clone(), paths);
+            if !config.aliases.contains(&alias) {
+                config.aliases.push(alias);
+            }
+        }
+    }
+    config
+}
+
+/// `entry` with every file it `extends` by path and its `references`, each with its folder. A reference
+/// to another folder is another project's config, unless that folder is hidden (`./.nuxt/tsconfig.app.json`).
+fn read_tsconfigs(entry: &Path) -> Vec<(PathBuf, serde_json::Value)> {
+    let mut queue: Vec<PathBuf> = entry.canonicalize().into_iter().collect();
+    let mut files: Vec<(PathBuf, serde_json::Value)> = Vec::new();
+    let mut next = 0;
+    while let Some(path) = queue.get(next).cloned() {
+        next += 1;
+        let Some(dir) = path.parent() else { continue };
+        let Some(json) = std::fs::read_to_string(&path).ok().and_then(|text| parse_jsonc(&text)) else {
+            eprintln!("[gaffer] graph: could not read {}, so its path aliases are unknown", path.display());
+            continue;
+        };
+        let extends = &json["extends"];
+        let extends = extends.as_str().into_iter().chain(extends.as_array().into_iter().flatten().filter_map(|e| e.as_str()));
+        let mut found: Vec<PathBuf> = extends
+            .filter(|e| e.starts_with('.') || e.starts_with('/'))
+            .flat_map(|e| [dir.join(e), dir.join(format!("{e}.json"))])
+            .collect();
+        if next == 1 {
+            let references = json["references"].as_array().into_iter().flatten().filter_map(|r| r["path"].as_str());
+            found.extend(references.map(|r| dir.join(r)).filter(|r| {
+                let hidden = |d: &Path| d.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'));
+                r.parent().is_some_and(|d| d == dir || hidden(d))
+            }));
+        }
+        for file in found.into_iter().filter(|f| f.is_file()).filter_map(|f| f.canonicalize().ok()) {
+            if !queue.contains(&file) {
+                queue.push(file);
+            }
+        }
+        files.push((dir.to_path_buf(), json));
+    }
+    files
+}
+
+/// JSON with `//` and `/* */` comments and trailing commas, as a tsconfig may hold.
+fn parse_jsonc(text: &str) -> Option<serde_json::Value> {
+    static COMMENT: OnceLock<Regex> = OnceLock::new();
+    static TRAILING_COMMA: OnceLock<Regex> = OnceLock::new();
+    // The first branch takes whole strings, so `"@/*"` starts no comment.
+    let comment = COMMENT.get_or_init(|| {
+        Regex::new(r#"(?s)("(?:[^"\\]|\\.)*")|//[^\n]*|/\*.*?\*/"#).expect("comment regex compiles")
+    });
+    let comma = TRAILING_COMMA
+        .get_or_init(|| Regex::new(r#"(?s)("(?:[^"\\]|\\.)*")|,(\s*[}\]])"#).expect("trailing comma regex compiles"));
+    let text = comment.replace_all(text.trim_start_matches('\u{feff}'), "$1");
+    serde_json::from_str(&comma.replace_all(&text, "$1$2")).ok()
+}
+
+/// True when `path` has an extension this extractor handles.
+pub fn is_script(path: &str) -> bool {
+    Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| SCRIPT_EXTENSIONS.contains(&e))
+}
+
+/// True when `file` (absolute, inside `project_root`) is in a folder its Nuxt app auto-imports from.
+pub fn is_nuxt_auto_import(file: &Path, project_root: &Path) -> bool {
+    let root = file.parent().and_then(|dir| TypeScriptExtractor::new().nuxt_root(dir, project_root));
+    root.and_then(|root| file.strip_prefix(root).ok())
+        .is_some_and(|rel| NUXT_AUTO_IMPORT_DIRS.iter().any(|dir| rel.starts_with(dir)))
+}
+
+/// The text of every `<script>` block of a `.vue` file. The rest is left out because a `/*` in
+/// the template (`accept="image/*"`) would hide the imports after it from the extractor.
+pub(super) fn vue_scripts(source: &str) -> String {
+    let blocks = source.split("<script").skip(1);
+    blocks.filter_map(|block| block.split("</script").next()).collect::<Vec<_>>().join("\n")
 }
 
 impl Default for TypeScriptExtractor {
@@ -125,7 +318,7 @@ fn import_regex() -> &'static Regex {
 
 impl ImportExtractor for TypeScriptExtractor {
     fn extensions(&self) -> &'static [&'static str] {
-        &["ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts"]
+        SCRIPT_EXTENSIONS
     }
 
     fn extract_imports(&self, source: &str) -> Vec<String> {
@@ -150,11 +343,7 @@ impl ImportExtractor for TypeScriptExtractor {
         let is_relative = specifier.starts_with("./") || specifier.starts_with("../");
         let is_absolute = specifier.starts_with('/');
         if !is_relative && !is_absolute {
-            if let Some(raw) = self.expand_nuxt_alias(specifier, importing_file, project_root) {
-                return try_resolve_path(&raw, project_root);
-            }
-            let index = self.package_index.get_or_init(|| build_package_index(project_root));
-            return resolve_workspace_package(specifier, index, project_root);
+            return self.resolve_bare(specifier, importing_file, project_root).into_iter().next();
         }
 
         let base = if is_absolute {
@@ -166,6 +355,17 @@ impl ImportExtractor for TypeScriptExtractor {
 
         try_resolve_path(&raw, project_root)
     }
+
+    fn resolve_many(&self, specifier: &str, importing_file: &Path, project_root: &Path) -> Vec<PathBuf> {
+        if specifier.starts_with(['.', '/']) {
+            return self.resolve(specifier, importing_file, project_root).into_iter().collect();
+        }
+        let mut targets = self.resolve_bare(specifier, importing_file, project_root);
+        if targets.is_empty() && !self.is_package(specifier, importing_file, project_root) {
+            targets.push(PathBuf::from(UNRESOLVED_ALIAS));
+        }
+        targets
+    }
 }
 
 /// Try a path with each candidate extension, falling back to `path/index.<ext>`.
@@ -175,12 +375,12 @@ fn try_resolve_path(raw: &Path, project_root: &Path) -> Option<PathBuf> {
         return canonicalize_within(raw, project_root);
     }
 
-    // Try appending each extension.
-    for ext in RESOLVE_EXTENSIONS {
-        let with_ext = raw.with_extension(ext);
-        if with_ext.exists() && with_ext.is_file() {
-            return canonicalize_within(&with_ext, project_root);
-        }
+    // `./user.service` is `user.service.ts`; `./foo.js` is `foo.ts` in an ES module project.
+    let appended = |ext: &str| PathBuf::from(format!("{}.{ext}", raw.display()));
+    let added = RESOLVE_EXTENSIONS.iter().map(|ext| appended(ext));
+    let replaced = RESOLVE_EXTENSIONS.iter().map(|ext| raw.with_extension(ext));
+    if let Some(file) = added.chain(replaced).find(|f| f.is_file()) {
+        return canonicalize_within(&file, project_root);
     }
 
     // Try as a directory: <raw>/index.<ext>.
@@ -193,7 +393,8 @@ fn try_resolve_path(raw: &Path, project_root: &Path) -> Option<PathBuf> {
         }
     }
 
-    None
+    let vue = [appended("vue"), raw.with_extension("vue")].into_iter().find(|f| f.is_file())?;
+    canonicalize_within(&vue, project_root)
 }
 
 /// Every `package.json` with a `name` under `project_root`, skipping the walker's directories.
@@ -390,6 +591,47 @@ mod tests {
         let src = "import {\n  Foo,\n  Bar,\n} from './shared';";
         let imports = TypeScriptExtractor::new().extract_imports(src);
         assert_eq!(imports, vec!["./shared".to_string()]);
+    }
+
+    #[test]
+    fn an_extensionless_import_resolves_to_a_vue_file_only_after_a_directory_index() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Tabs")).unwrap();
+        for f in ["Tabs.vue", "Tabs/index.ts", "Card.vue"] {
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        let from = dir.path().join("a.spec.ts");
+        let extractor = TypeScriptExtractor::new();
+        assert_eq!(extractor.resolve("./Tabs", &from, dir.path()), Some(PathBuf::from("Tabs/index.ts")));
+        assert_eq!(extractor.resolve("./Card", &from, dir.path()), Some(PathBuf::from("Card.vue")));
+    }
+
+    #[test]
+    fn a_dot_in_the_file_name_is_not_an_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["user.ts", "user.service.ts", "Card.base.vue", "money.ts"] {
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        let from = dir.path().join("a.spec.ts");
+        let extractor = TypeScriptExtractor::new();
+        for (import, file) in [("./user.service", "user.service.ts"), ("./Card.base", "Card.base.vue"), ("./money.js", "money.ts")] {
+            assert_eq!(extractor.resolve(import, &from, dir.path()), Some(PathBuf::from(file)), "{import}");
+        }
+    }
+
+    #[test]
+    fn only_a_specifier_that_names_no_package_is_an_unresolved_alias() {
+        let dir = workspace_fixture();
+        let spec = dir.path().join("apps/web/tests/a.spec.ts");
+        std::fs::write(dir.path().join("package.json"), r#"{"devDependencies":{"vitest":"^3","@vue/test-utils":"^2"}}"#).unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/hoisted")).unwrap();
+        let extractor = TypeScriptExtractor::new();
+        for package in ["vitest/config", "@vue/test-utils", "hoisted", "fs/promises", "node:fs", "virtual:icons", "@acme/shared/styles.css"] {
+            assert!(extractor.resolve_many(package, &spec, dir.path()).is_empty(), "{package}");
+        }
+        for alias in ["@/money", "~/money", "#money", "@components/Price", "src/money", "util/money"] {
+            assert_eq!(extractor.resolve_many(alias, &spec, dir.path()), [PathBuf::from(UNRESOLVED_ALIAS)], "{alias}");
+        }
     }
 
     #[test]

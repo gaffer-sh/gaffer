@@ -6,7 +6,7 @@ use colored::Colorize;
 use gaffer_core::types::{
     ClassificationResult, ClassifiedFailure, ComparisonResult, CoverageDelta, CoverageSummary,
     DurationAnalysis, FailureClassification, FailureSearchResult, FlakyTestResult,
-    HealthScore, RecentRun, RunReport, SyncResult, TestEvent, TestHistoryEntry, TestIntelligence,
+    HealthScore, RecentRun, RunReport, SelectionReport, SyncResult, TestEvent, TestHistoryEntry, TestIntelligence,
     status,
 };
 
@@ -99,7 +99,9 @@ pub fn print_health(health: &HealthScore, intelligence: Option<&TestIntelligence
 
     eprintln!("{}", line);
 
-    if health.zero_test_runs_7d > 0 {
+    // A run of `gaffer test` that delivered tests is not told about earlier runs that did not.
+    let delivered = intelligence.is_some() && health.score.is_some();
+    if health.zero_test_runs_7d > 0 && !delivered {
         let runs = if health.zero_test_runs_7d == 1 { "run" } else { "runs" };
         eprintln!(
             "{}",
@@ -291,6 +293,10 @@ pub fn print_sync(result: &SyncResult) {
             .yellow()
         );
     }
+    if result.unsaved && result.failed + result.rate_limited > 0 {
+        eprintln!("{}", "Sync: the upload failed, and this run cannot be sent again because it was not saved".yellow());
+        return;
+    }
     if result.failed > 0 {
         eprintln!(
             "{}",
@@ -365,22 +371,26 @@ pub fn print_runs(runs: &[RecentRun]) {
         let duration_secs = run.duration_ms / 1000.0;
 
         let skipped = if run.skipped > 0 { format!(" {} skipped", run.skipped) } else { String::new() };
+        // Gaffer reads the reports after the command ends, so an interrupted run has no counts and no framework.
+        if run.status == "interrupted" {
+            eprintln!("  {} {} {} ({})", &run.id[..8.min(run.id.len())], branch.dimmed(), commit.dimmed(), "interrupted, no results read".yellow());
+            continue;
+        }
+
         let status_str = if run.failed > 0 {
             format!("{} passed {} failed{}", run.passed, run.failed, skipped).red().to_string()
         } else {
             format!("{} passed{}", run.passed, skipped).green().to_string()
         };
 
-        let interrupted = if run.status == "interrupted" { format!("  {}", "interrupted".yellow()) } else { String::new() };
         eprintln!(
-            "  {} {} {} ({}) {:.1}s  {}{}",
+            "  {} {} {} ({}) {:.1}s  {}",
             &run.id[..8.min(run.id.len())],
             branch.dimmed(),
             commit.dimmed(),
             status_str,
             duration_secs,
             run.framework.dimmed(),
-            interrupted,
         );
     }
 }
@@ -423,6 +433,31 @@ pub fn print_history(history: &[TestHistoryEntry]) {
         }
 
         eprintln!();
+    }
+}
+
+/// Print how often `--affected` would have skipped a failed test (for `gaffer query selection`).
+pub fn print_selection(report: &SelectionReport) {
+    if report.runs_audited == 0 {
+        eprintln!("No audited runs yet. A full `gaffer test` run is audited when files changed against the default branch.");
+        return;
+    }
+
+    eprintln!("{}", format!("{} audited, {} with a failed test that --affected would have skipped", plural(report.runs_audited, "run"), report.runs_with_miss).bold());
+    eprintln!("Only {} could show one: a test failed, and --affected would not have run everything.", report.runs_that_could_miss);
+    if report.unplaced_tests > 0 {
+        eprintln!("Not counted: {} that could not be matched to a file.", plural(report.unplaced_tests, "failed test"));
+    }
+
+    for run in &report.misses {
+        let commit = run.commit_sha.as_deref().map(|c| &c[..7.min(c.len())]).unwrap_or("-");
+        eprintln!();
+        eprintln!("  {} {} {}", &run.run_id[..8.min(run.run_id.len())], run.branch.as_deref().unwrap_or("-").dimmed(), commit.dimmed());
+        for t in &run.audit.missed_tests {
+            let unsure = if t.classification == FailureClassification::Unknown { "  (no default-branch run to compare with: it may have failed before)" } else { "" };
+            eprintln!("    {}{}", test_label(t.file.as_deref(), &t.name).red(), unsure);
+        }
+        eprintln!("    changed: {}", run.audit.changed_files.join(", ").dimmed());
     }
 }
 
@@ -479,7 +514,7 @@ pub fn print_comparison(comparison: &ComparisonResult) {
         stats.push(format!("{} pre-existing", pre_existing_count).dimmed().to_string());
     }
     if stats.is_empty() {
-        stats.push("no changes".dimmed().to_string());
+        stats.push("no new or fixed failures".dimmed().to_string());
     }
     parts.push(stats.join(", "));
 
@@ -624,7 +659,9 @@ pub fn print_errors(failures: &[&TestEvent]) {
     for t in failures {
         eprintln!("\n  {}  {}", "FAIL".red().bold(), test_label(t.file_path.as_deref(), &t.name));
 
-        for text in [&t.error, &t.error_stack].into_iter().flatten() {
+        // Gradle repeats the message as the first lines of the stack.
+        let error = t.error.as_ref().filter(|e| !t.error_stack.as_ref().is_some_and(|s| s.trim_start().starts_with(e.trim())));
+        for text in [error, t.error_stack.as_ref()].into_iter().flatten() {
             for line in text.lines() {
                 eprintln!("       {}", line);
             }
@@ -806,15 +843,19 @@ pub fn print_report(report: &RunReport, exit_code: i32, failures: &[&TestEvent],
     );
 
     // A crashed setup, a coverage threshold or a chained command can each exit non-zero on an all-pass report (GAF-727).
-    if exit_code != 0 && report.summary.failed == 0 && report.summary.total > 0 {
-        eprintln!(
-            "{}",
-            format!(
-                "Runner exited {exit_code} with no failed tests in the report: the run may be incomplete. \
-                 Check its output for setup or collection errors, a coverage threshold, or a later command."
-            )
-            .red()
-        );
+    // A failure outside the counts (an example project's, GAF-1109) is named below and explains the exit code.
+    let explained = !classification.classified_failures.is_empty();
+    if exit_code != 0 && report.summary.failed == 0 && (report.summary.total > 0 || explained) {
+        if !explained {
+            eprintln!(
+                "{}",
+                format!(
+                    "Runner exited {exit_code} with no failed tests in the report: the run may be incomplete. \
+                     Check its output for setup or collection errors, a coverage threshold, or a later command."
+                )
+                .red()
+            );
+        }
         eprintln!("Health: {}", format!("not shown (runner exited {exit_code})").yellow());
     } else if let Some(health) = &report.health {
         print_health(health, report.intelligence.as_ref());
@@ -966,6 +1007,7 @@ mod tests {
             dashboard_urls: Vec::new(),
             unmarked: 0,
             rate_limited: 0,
+            unsaved: false,
             reports: reports
                 .iter()
                 .enumerate()

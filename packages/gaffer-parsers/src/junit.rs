@@ -196,16 +196,18 @@ fn assign_element_body(body: &str, message: &mut Option<String>, stack: &mut Opt
 /// Derive a file path from a pytest-style dotted classname, which is the only
 /// locality pytest's JUnit output carries. Only a `test_*` or `*_test` module
 /// segment counts, pytest's default file patterns, so a Java
-/// `com.foo.BarTest` never turns into an invented `.py` path.
+/// `com.foo.BarTest` never turns into an invented `.py` path. A folder above the
+/// module may hold a hyphen (`my-pkg/tests/test_x.py`, GAF-1115).
 fn file_path_from_python_classname(classname: &str) -> Option<String> {
     let segments: Vec<&str> = classname.split('.').collect();
     let is_identifier = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !segments.iter().all(|s| is_identifier(s)) {
-        return None;
-    }
     let module = segments
         .iter()
         .rposition(|s| s.starts_with("test_") || s.ends_with("_test"))?;
+    let (folders, names) = segments.split_at(module);
+    if !names.iter().all(|s| is_identifier(s)) || !folders.iter().all(|s| is_identifier(&s.replace('-', "_"))) {
+        return None;
+    }
     Some(format!("{}.py", segments[..=module].join("/")))
 }
 

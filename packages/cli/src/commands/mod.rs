@@ -4,6 +4,7 @@ pub mod doctor;
 pub mod init;
 pub mod login;
 pub mod query;
+pub mod selection_audit;
 pub mod sync;
 pub mod test;
 pub mod upload;

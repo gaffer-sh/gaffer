@@ -1,5 +1,6 @@
 //! Report file parsers — delegates detection and parsing to `gaffer_parsers::ParserRegistry`.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -74,15 +75,23 @@ fn declares_no_tests(registry: &ParserRegistry, content: &str, filename: &str) -
 /// Convert a gaffer_parsers::ParsedReport into gaffer_core's ParsedReport.
 fn convert_parsed_report(report: gaffer_parsers::types::ParsedReport) -> ParsedReport {
     let multi_project = report.metadata["projects"].as_array().is_some_and(|p| p.len() > 1);
+    let tests = report.test_cases.into_iter().map(|tc| convert_test_case(with_legacy_name(tc, multi_project))).collect();
     ParsedReport {
         framework: report.framework,
-        tests: report
-            .test_cases
-            .into_iter()
-            .map(|tc| convert_test_case(with_legacy_name(tc, multi_project)))
-            .collect(),
+        tests: without_go_parents_failed_by_a_subtest(tests),
         duration_ms: report.summary.duration_ms,
     }
+}
+
+/// `tests` minus each Go test that failed only because a subtest of it (`TestDue/ten`) did: Go
+/// fails the parent too, so one failure would count twice (GAF-1116). Such a parent's error is
+/// gotestsum's placeholder message, `Failed`. A parent whose own output holds a line beyond go
+/// test's framing has that line as its error and keeps its failure.
+fn without_go_parents_failed_by_a_subtest(mut tests: Vec<TestEvent>) -> Vec<TestEvent> {
+    let failed = tests.iter().filter(|t| t.status == crate::types::status::FAILED);
+    let parents: HashSet<String> = failed.flat_map(|t| t.name.match_indices('/').map(|(i, _)| t.name[..i].to_string())).collect();
+    tests.retain(|t| t.status != crate::types::status::FAILED || t.error.as_deref() != Some("Failed") || !parents.contains(&t.name));
+    tests
 }
 
 /// Put back the ` [project]` suffix the parser moved into `variant` (GAF-794),
@@ -479,17 +488,34 @@ mod tests {
         );
     }
 
+    /// GAF-1116: Go fails a parent with its subtest, and the parent's own output holds no error.
     #[test]
-    fn go_parents_failed_only_by_a_subtest_group_by_package() {
+    fn go_parents_failed_only_by_a_subtest_are_not_failures() {
         assert_eq!(
             patterns("junit-gotestsum-subtests.xml"),
             [
-                "Failed tests in example.com/shop/internal/checkout (no error message captured) x1",
-                "Failed tests in example.com/shop/internal/report (no error message captured) x1",
                 "checkout_test.go:23: Due(\"TEN\") = 800, want 900 x1",
                 "report_test.go:24: Line(\"TEN\") = \"due $8.00\", want \"due $9.00\" x1",
             ]
         );
+    }
+
+    #[test]
+    fn a_go_parent_is_dropped_only_when_a_subtest_of_it_explains_the_failure() {
+        let failed_names = |cases: &[(&str, &str)]| -> Vec<String> {
+            let cases: String = cases
+                .iter()
+                .map(|(name, body)| format!(r#"<testcase classname="ex.com/p" name="{name}"><failure message="Failed" type="">=== RUN   {name}&#xA;{body}--- FAIL: {name} (0.00s)&#xA;</failure></testcase>"#))
+                .collect();
+            let xml = format!(r#"<testsuites><testsuite name="ex.com/p">{cases}</testsuite></testsuites>"#);
+            let report = parse_report(Path::new("junit.xml"), &xml).unwrap();
+            report.tests.into_iter().map(|t| t.name.replace("ex.com/p > ", "")).collect()
+        };
+        let error = "    a_test.go:3: boom&#xA;";
+        assert_eq!(failed_names(&[("TestA/b/c", error), ("TestA/b", ""), ("TestA", "")]), ["TestA/b/c"], "nested");
+        assert_eq!(failed_names(&[("TestA/b", error), ("TestA", error)]), ["TestA/b", "TestA"], "the parent has its own error");
+        assert_eq!(failed_names(&[("TestAB/c", error), ("TestA", "")]), ["TestAB/c", "TestA"], "another test's subtest");
+        assert_eq!(failed_names(&[("TestA/b", ""), ("TestA", "")]), ["TestA/b"], "a subtest failed by t.Fail()");
     }
 
     /// GAF-1096: Surefire writes a `tests="0"` file for the outer class of `@Nested` tests.

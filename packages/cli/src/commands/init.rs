@@ -28,7 +28,9 @@ const MONOREPO_MARKERS: &[&str] = &[
 ];
 
 pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
-    let api_base = api_url.unwrap_or(DEFAULT_API_URL);
+    let config_path = project_root.join(".gaffer/config.toml");
+    let (saved_token, saved_api_url) = config::saved_project(&config_path)?;
+    let api_base = api_url.or(saved_api_url.as_deref()).unwrap_or(DEFAULT_API_URL);
 
     println!();
 
@@ -100,19 +102,22 @@ pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
     ensure_gitignore(project_root);
 
     // 5. Write .gaffer/config.toml
-    let persist_api_url = if api_base != DEFAULT_API_URL { Some(api_base) } else { None };
     let patterns: Vec<String> = crate::config::DEFAULT_REPORT_PATTERNS.iter().map(|s| s.to_string()).collect();
-    let config_path = project_root.join(".gaffer/config.toml");
-    config::write_config(project_root, token.as_deref(), persist_api_url, &patterns)
+    let written = match config_path.exists() {
+        false => "Created:",
+        true if token.is_some() || api_url.is_some() => "Updated:",
+        true => "Kept:",
+    };
+    config::write_config(project_root, token.as_deref(), api_url, &patterns)
         .context("Failed to write .gaffer/config.toml")?;
-    println!("  {} {}", "Created:".green().bold(), config_path.display());
+    println!("  {} {}", written.green().bold(), config_path.display());
 
     // 6. GitHub Actions upload workflow (only when the repo has .github/workflows)
     workflow_step(project_root, &frameworks)?;
 
     // 7. Done
     println!();
-    if token.is_some() {
+    if token.is_some() || saved_token.is_some() {
         println!(
             "  {} Run: {} to capture and sync test results.",
             "Done!".green().bold(),
@@ -144,7 +149,8 @@ pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
 /// `gaffer init --global` — authenticate and write to the global config directory.
 /// Skips framework detection, reporter guidance, report patterns, and .gitignore.
 pub fn run_global(api_url: Option<&str>) -> Result<()> {
-    let api_base = api_url.unwrap_or(DEFAULT_API_URL);
+    let saved_api_url = config::saved_global_api_url()?;
+    let api_base = api_url.or(saved_api_url.as_deref()).unwrap_or(DEFAULT_API_URL);
 
     println!();
     println!("  {} Setting up global Gaffer authentication", "Global:".bold());
@@ -160,8 +166,7 @@ pub fn run_global(api_url: Option<&str>) -> Result<()> {
     };
 
     // Write global config (auth only — no report patterns)
-    let persist_api_url = if api_base != DEFAULT_API_URL { Some(api_base) } else { None };
-    config::write_global_config(Some(&token), persist_api_url)
+    config::write_global_config(Some(&token), api_url)
         .context("Failed to write global config")?;
 
     let global_path = config::global_config_path()

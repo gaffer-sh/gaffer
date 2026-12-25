@@ -73,17 +73,38 @@ pub fn is_report_path(rel: &str) -> bool {
 }
 
 /// Held while a `gaffer test` reads the reports written in `dir`: `<store dir>/runs/<key>.lock`,
-/// with the folder's path in `<key>.dir` beside it. The OS drops the lock when gaffer exits.
+/// beside it `<key>.dir`, the folder's path and then the command's arguments, separated by NUL (no argument can hold one), and
+/// `<key>.read`, the reports its runs read as their own. The OS drops the lock when gaffer exits.
 pub struct RunLock {
     _file: std::fs::File,
     runs: PathBuf,
     key: String,
 }
 
+/// Another `gaffer test` run of this store: the folder it runs in and its command.
+#[derive(Clone)]
+pub struct OtherRun {
+    pub dir: PathBuf,
+    pub argv: Vec<String>,
+}
+
+/// One version of the report at `path`: its fingerprint and path, as a line of a `.read` file.
+fn report_version(path: &Path) -> Option<String> {
+    let (modified, size, hash) = fingerprint(path)?;
+    Some(format!("{} {size} {hash}\t{}", modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos(), path.display()))
+}
+
+/// Write `body` to `file` by renaming it into place, so another run never reads half of it.
+fn write_whole(file: &Path, body: &str) -> std::io::Result<()> {
+    let mut partial = file.as_os_str().to_owned();
+    partial.push(".tmp");
+    std::fs::write(&partial, body).and_then(|()| std::fs::rename(&partial, file))
+}
+
 impl RunLock {
     /// Lock `dir`, first saying so on stderr and waiting when another run holds it. `None`
     /// after a warning when the lock file cannot be made: the run goes on unlocked.
-    pub fn acquire(store_dir: &Path, dir: &Path) -> Option<Self> {
+    pub fn acquire(store_dir: &Path, dir: &Path, argv: &[String]) -> Option<Self> {
         let runs = store_dir.join("runs");
         // FNV-1a: stable across gaffer builds, unlike `DefaultHasher`.
         let hash = dir.to_string_lossy().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
@@ -104,13 +125,13 @@ impl RunLock {
         if let Err(e) = file.lock() {
             eprintln!("[gaffer] Warning: could not lock {}: {}", runs.display(), e);
         }
-        let _ = std::fs::write(runs.join(format!("{key}.dir")), dir.to_string_lossy().as_bytes());
+        let _ = write_whole(&runs.join(format!("{key}.dir")), &format!("{}\0{}", dir.display(), argv.join("\0")));
         Some(RunLock { _file: file, runs, key })
     }
 
-    /// The folders other `gaffer test` runs of this store are running in right now, or started in
-    /// at or after `since` (their `.dir` was written then), so a run that came and went is named too.
-    pub fn others(&self, since: SystemTime) -> Vec<PathBuf> {
+    /// The other `gaffer test` runs of this store running right now, or started at or after
+    /// `since` (their `.dir` was written then), so a run that came and went is named too.
+    pub fn others(&self, since: SystemTime) -> Vec<OtherRun> {
         let Ok(entries) = std::fs::read_dir(&self.runs) else { return Vec::new() };
         let started = |p: &Path| std::fs::metadata(p.with_extension("dir")).and_then(|m| m.modified()).is_ok_and(|t| t >= since);
         entries
@@ -118,8 +139,37 @@ impl RunLock {
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "lock") && p.file_stem().is_some_and(|s| *s != *self.key))
             .filter(|p| started(p) || std::fs::File::open(p).is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock))))
-            .filter_map(|p| std::fs::read_to_string(p.with_extension("dir")).ok().map(PathBuf::from))
+            .filter_map(|p| std::fs::read_to_string(p.with_extension("dir")).ok())
+            .filter_map(|run| {
+                let mut fields = run.split('\0');
+                Some(OtherRun { dir: PathBuf::from(fields.next()?), argv: fields.map(str::to_string).collect() })
+            })
             .collect()
+    }
+
+    /// Record `reports` as written by this run, so a run that ends later leaves them out. Records
+    /// of a report since replaced or deleted are dropped.
+    pub fn claim(&self, reports: &[PathBuf]) {
+        let file = self.runs.join(format!("{}.read", self.key));
+        let old = std::fs::read_to_string(&file).unwrap_or_default();
+        let current = old.lines().filter(|l| l.split_once('\t').and_then(|(_, p)| report_version(Path::new(p))).as_deref() == Some(*l));
+        let lines: Vec<String> = current.map(str::to_string).chain(reports.iter().filter_map(|p| report_version(p))).collect();
+        if let Err(e) = write_whole(&file, &lines.join("\n")) {
+            eprintln!("[gaffer] Warning: could not write {}: {}; another run could count this run's tests", file.display(), e);
+        }
+    }
+
+    /// Those of `reports` that a run in another folder recorded as its own.
+    pub fn claimed_by_others(&self, reports: &[PathBuf]) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(&self.runs) else { return Vec::new() };
+        let claimed: std::collections::HashSet<String> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "read") && p.file_stem().is_some_and(|s| *s != *self.key))
+            .filter_map(|p| std::fs::read_to_string(p).ok())
+            .flat_map(|f| f.lines().map(str::to_string).collect::<Vec<_>>())
+            .collect();
+        reports.iter().filter(|p| report_version(p).is_some_and(|v| claimed.contains(&v))).cloned().collect()
     }
 }
 
@@ -296,6 +346,31 @@ fn is_fixture_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_runs_command_is_read_back_whole() {
+        let store = tempfile::tempdir().unwrap();
+        let argv = ["sh".to_string(), "-c".to_string(), "npx jest\nexit 0".to_string()];
+        let _running = RunLock::acquire(store.path(), Path::new("/r/a"), &argv).unwrap();
+        let others = RunLock::acquire(store.path(), Path::new("/r/b"), &[]).unwrap().others(SystemTime::now());
+        assert_eq!(others.len(), 1);
+        assert_eq!((others[0].dir.as_path(), others[0].argv.as_slice()), (Path::new("/r/a"), &argv[..]));
+    }
+
+    #[test]
+    fn a_claim_does_not_cover_a_report_rewritten_with_the_same_mtime() {
+        let store = tempfile::tempdir().unwrap();
+        let report = store.path().join("junit.xml");
+        std::fs::write(&report, "one").unwrap();
+        let mtime = std::fs::metadata(&report).unwrap().modified().unwrap();
+        let reports = [report.clone()];
+        RunLock::acquire(store.path(), Path::new("/r/a"), &[]).unwrap().claim(&reports);
+        let other = RunLock::acquire(store.path(), Path::new("/r/b"), &[]).unwrap();
+        assert_eq!(other.claimed_by_others(&reports), reports);
+        std::fs::write(&report, "two").unwrap();
+        std::fs::File::options().write(true).open(&report).unwrap().set_modified(mtime).unwrap();
+        assert!(other.claimed_by_others(&reports).is_empty());
+    }
 
     #[test]
     fn context_files_leave_out_dotnet_build_output() {

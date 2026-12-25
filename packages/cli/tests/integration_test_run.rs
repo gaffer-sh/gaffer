@@ -1,7 +1,7 @@
 //! Integration tests for the local run lifecycle of `gaffer test`: every exit path
 //! after `start_run` must leave the run in a terminal status, never `running`.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use gaffer_core::db::Database;
 use gaffer_core::types::RunStatus;
@@ -94,6 +94,98 @@ fn run_in_seeded_project(seed: impl FnOnce(&std::path::Path), script: &str, extr
 
 fn total(json: &serde_json::Value) -> i64 {
     json["summary"]["total"].as_i64().unwrap()
+}
+
+fn assert_ran_unsaved(output: &std::process::Output, reason: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "stderr: {stderr}");
+    assert_eq!(stderr.matches("not saved to the local history").count(), 1, "stderr: {stderr}");
+    assert!(stderr.contains(reason), "stderr: {stderr}");
+    assert!(stderr.contains("1 passed"), "stderr: {stderr}");
+}
+
+#[test]
+fn a_store_that_cannot_be_opened_does_not_stop_the_tests() {
+    let script = format!("echo '{JUNIT_ONE_PASS}' > junit.xml; exit 3");
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = dir.path().join(".gaffer/data.db");
+    let db = Database::open(&store).unwrap();
+    let lock = db.write_lock().unwrap();
+    assert_ran_unsaved(&gaffer_in(dir.path(), dir.path(), &["test", "--", "sh", "-c", &script]).output().unwrap(), "database is locked");
+    drop(lock);
+    assert!(db.get_recent_runs(10).unwrap().is_empty());
+
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join(".gaffer")).unwrap();
+    std::fs::write(dir.path().join(".gaffer/data.db"), "not a database, and long enough to have a header".repeat(9)).unwrap();
+    assert_ran_unsaved(&gaffer_in(dir.path(), dir.path(), &["test", "--", "sh", "-c", &script]).output().unwrap(), "not a database");
+}
+
+/// The selection audit at the end of a full run (GAF-1057) writes to the store too: locked before
+/// or during the run, the audit is still made and the one warning stays one.
+#[test]
+fn a_locked_store_does_not_stop_a_run_that_is_audited() {
+    for locked_from_the_start in [true, false] {
+        let (dir, root) = vitest_repo();
+        std::fs::write(root.join("src/a.ts"), "export const a = 2\n").unwrap();
+        let db = Database::open(&root.join(".git/gaffer/data.db")).unwrap();
+        let early = locked_from_the_start.then(|| db.write_lock().unwrap());
+        let script = format!(
+            "mkdir -p .gaffer; touch .gaffer/started; while [ ! -f .gaffer/go ]; do sleep 0.05; done; {}; exit 3",
+            vitest_script(&[("src/a.test.ts", true), ("src/b.test.ts", false)])
+        );
+        let child = gaffer_in(&root, dir.path(), &["test", "--format", "json", "--", "sh", "-c", &script])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        while !root.join(".gaffer/started").exists() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _lock = early.unwrap_or_else(|| db.write_lock().unwrap());
+        std::fs::write(root.join(".gaffer/go"), "").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(3), "stderr: {stderr}");
+        assert_eq!(stderr.matches("Warning").count(), 1, "stderr: {stderr}");
+        assert!(stderr.contains("not saved to the local history"), "stderr: {stderr}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["selection_audit"]["failed"], 1, "{json}");
+    }
+}
+
+/// A line number SQLite cannot hold costs that one test, not the run or its exit code.
+#[test]
+fn a_test_the_store_rejects_does_not_fail_the_run() {
+    let junit = JUNIT_ONE_PASS.replace("<testcase ", r#"<testcase line="18446744073709551615" "#);
+    let (json, stderr) = run_in_project(&format!("echo '{junit}' > junit.xml"), &[]);
+    assert!(total(&json) == 1 && stderr.contains("failed to record test") && !stderr.contains("not saved"), "stderr: {stderr}");
+}
+
+/// The retry queue went with the run, so gaffer does not promise a retry.
+#[test]
+fn an_unsaved_run_that_fails_to_upload_does_not_promise_a_retry() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join(".gaffer")).unwrap();
+    std::fs::write(dir.path().join(".gaffer/data.db"), "not a database, and long enough to have a header".repeat(9)).unwrap();
+    let script = format!("echo '{JUNIT_ONE_PASS}' > junit.xml");
+    let out = gaffer_in(dir.path(), dir.path(), &["test", "--token", "gfr_x", "--api-url", "http://127.0.0.1:1", "--", "sh", "-c", &script]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && stderr.contains("cannot be sent again") && !stderr.contains("will retry"), "stderr: {stderr}");
+}
+
+#[test]
+fn a_store_locked_while_the_tests_run_keeps_their_exit_code() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let script = format!("touch started; while [ ! -f go ]; do sleep 0.05; done; echo '{JUNIT_ONE_PASS}' > junit.xml; exit 3");
+    let child = gaffer_in(dir.path(), dir.path(), &["test", "--", "sh", "-c", &script]).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    while !dir.path().join("started").exists() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let db = Database::open(&dir.path().join(".gaffer/data.db")).unwrap();
+    let _lock = db.write_lock().unwrap();
+    std::fs::write(dir.path().join("go"), "").unwrap();
+    assert_ran_unsaved(&child.wait_with_output().unwrap(), "database is locked");
 }
 
 #[test]
@@ -374,6 +466,34 @@ fn a_gradle_run_that_skips_a_project_says_so() {
     assert!(!stderr.contains("no new test report"), "stderr: {stderr}");
 }
 
+/// Classnames as pytest 9 writes them (GAF-1134).
+#[test]
+fn a_pytest_file_is_found_when_its_path_holds_a_dot_a_space_or_a_hyphen() {
+    let files = ["v1.2/test_dot.py", "my tests/test_sp.py", "t/test_api-v2.py", "t/test_ok.py"];
+    let cases = |from: &str| -> String { files
+        .iter()
+        .map(|f| format!(r#"<testcase classname="{from}{}.TestC" name="test_x" time="0.1"><failure message="m">b</failure></testcase>"#, f.trim_end_matches(".py").replace('/', ".")))
+        .collect() };
+    // The last one is pytest started in the package with its rootdir at the repository root.
+    for (package, from) in [("", ""), ("pkgs/a/", ""), ("pkgs/a/", "pkgs.a.")] {
+        let junit = format!(r#"<testsuites><testsuite name="pytest" tests="4" failures="4">{}</testsuite></testsuites>"#, cases(from));
+        let seed = |dir: &std::path::Path| {
+            for f in files {
+                let file = dir.join(package).join(f);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "").unwrap();
+            }
+            std::fs::write(dir.join(package).join("pyproject.toml"), "").unwrap();
+        };
+        let (json, stderr) = run_in_seeded_project(seed, &format!("mkdir -p '{package}.gaffer/reports' && echo '{junit}' > '{package}.gaffer/reports/junit.xml'"), &[]);
+        let failures = json["failures"].as_array().unwrap();
+        for (failure, file) in failures.iter().zip(files) {
+            assert_eq!(failure["file"], format!("{package}{file}"), "stderr: {stderr}; {failure}");
+        }
+        assert_eq!(failures.len(), 4);
+    }
+}
+
 /// GAF-1107 AC3: the Gradle short-count warning counts only projects of the build the command ran
 /// and of the tasks it names, so a nested standalone build and an unnamed project are not short.
 #[cfg(unix)]
@@ -399,8 +519,46 @@ fn a_gradle_run_counts_only_the_projects_it_runs() {
     assert!(!stderr.contains("no new test report"), "nested build counted: {stderr}");
     let stderr = run("a", &[":a:test"]);
     assert!(!stderr.contains("no new test report"), "unnamed project counted: {stderr}");
+    for args in [&["-p", "a", "test"][..], &["--project-dir=a", "test"], &["-p", "a", ":a:test"]] {
+        let stderr = run("a", args);
+        assert!(!stderr.contains("no new test report"), "{args:?} counted the other project: {stderr}");
+    }
+    for (wrote, args) in [("b", &["-p", "a", "test"][..]), ("a", &["-p", "a", ":b:test"])] {
+        let stderr = run(wrote, args);
+        assert!(stderr.contains("no new test report in 1 project(s)"), "{args:?}; stderr: {stderr}");
+    }
     let stderr = run("a", &["test"]);
     assert!(stderr.contains("no new test report in 1 project(s)"), "stderr: {stderr}");
+}
+
+/// GAF-1114: `gradlew -p ..` from inside a subproject counts every project Gradle ran, and warns
+/// when one of them wrote no new report.
+#[cfg(unix)]
+#[test]
+fn a_gradle_run_pointed_at_the_parent_build_counts_every_project() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, root) = git_repo();
+    std::fs::write(root.join("settings.gradle"), "include 'a', 'b'\n").unwrap();
+    for p in ["a", "b"] {
+        std::fs::create_dir_all(root.join(p).join("build/test-results/test")).unwrap();
+    }
+    let run = |projects: &str, flag: &[&str]| {
+        let script = format!("#!/bin/sh\nfor p in {projects}; do echo '{JUNIT_ONE_PASS}' > ../$p/build/test-results/test/TEST-s.xml; done\n");
+        std::fs::write(root.join("a/gradlew"), script).unwrap();
+        std::fs::set_permissions(root.join("a/gradlew"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = gaffer_in(&root.join("a"), dir.path(), &[&["test", "--format", "json", "--", "./gradlew"], flag, &["test"]].concat()).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (total(&serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}; stderr: {stderr}"))), stderr)
+    };
+    for flag in [&["-p", ".."][..], &["-p=.."], &["-p.."], &["--project-dir", ".."], &["--project-dir=.."]] {
+        let (total, stderr) = run("a b", flag);
+        assert_eq!(total, 2, "{flag:?}; stderr: {stderr}");
+        assert!(!stderr.contains("no new test report"), "{flag:?}; stderr: {stderr}");
+    }
+    let (total, stderr) = run("a", &["-p", ".."]);
+    assert!(total == 1 && stderr.contains("no new test report in 1 project(s)"), "stderr: {stderr}");
+    let (total, stderr) = run("a", &[]);
+    assert!(total == 1 && !stderr.contains("no new test report"), "stderr: {stderr}");
 }
 
 /// GAF-1107 AC4: a Maven run that stops at a failing module, leaving modules with only an older
@@ -428,7 +586,8 @@ fn a_maven_run_that_stops_at_a_failing_module_says_so() {
 }
 
 /// GAF-1107 AC5: a run that reads reports above its folder warns about a run that started and
-/// ended while it ran, not only one still running when it reads.
+/// ended while it ran, not only one still running when it reads. GAF-1112: it leaves out the
+/// report that run read as its own.
 #[test]
 fn a_run_that_came_and_went_during_this_one_is_named() {
     let (dir, root) = git_repo();
@@ -446,14 +605,15 @@ fn a_run_that_came_and_went_during_this_one_is_named() {
     assert!(Command::new("sh").args(["-c", &wait("b-started")]).status().unwrap().success());
     json_run(&root.join("a"), dir.path(), &write("a"));
     std::fs::write(mark("a-done"), "").unwrap();
-    let (_, stderr_b) = b.join().unwrap();
+    let (json_b, stderr_b) = b.join().unwrap();
     assert!(stderr_b.contains("counts may include") && stderr_b.contains("repo/a"), "stderr: {stderr_b}");
+    assert!(total(&json_b) == 1 && stderr_b.contains("junit-a.xml: another gaffer test wrote it"), "stderr: {stderr_b}");
 }
 
-/// GAF-1105 AC5: two runs at once in two folders whose reports are found at the repository root,
-/// above both, each warn that their counts may include the other's tests.
+/// GAF-1112: a run that was already going when this one started, and ended before this one read its
+/// reports, keeps the report it read as its own.
 #[test]
-fn two_runs_reading_reports_above_their_folders_warn() {
+fn a_run_that_started_first_and_ended_first_keeps_its_report() {
     let (dir, root) = git_repo();
     for p in ["a", "b"] {
         std::fs::create_dir(root.join(p)).unwrap();
@@ -461,20 +621,161 @@ fn two_runs_reading_reports_above_their_folders_warn() {
     let mark = |name: &str| dir.path().join(name).display().to_string();
     let wait = |name: &str| format!("i=0; while [ ! -e {} ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done", mark(name));
     let write = |p: &str| format!("mkdir -p ../test-results && echo '{JUNIT_ONE_PASS}' > ../test-results/junit-{p}.xml");
-    let a = {
-        let script = format!("touch {}; {}; {}; touch {}", mark("a-started"), wait("b-wrote"), write("a"), mark("a-wrote"));
-        let (cwd, home) = (root.join("a"), dir.path().to_path_buf());
+    let run = |p: &str, script: String| {
+        let (cwd, home) = (root.join(p), dir.path().to_path_buf());
         std::thread::spawn(move || json_run(&cwd, &home, &script))
     };
-    let started = wait("a-started");
-    assert!(Command::new("sh").args(["-c", &started]).status().unwrap().success());
+    let a = run("a", format!("touch {}; {}; {}", mark("a-started"), wait("b-started"), write("a")));
+    assert!(Command::new("sh").args(["-c", &wait("a-started")]).status().unwrap().success());
+    let b = run("b", format!("touch {}; {}; {}", mark("b-started"), wait("a-ended"), write("b")));
+    let (json_a, stderr_a) = a.join().unwrap();
+    std::fs::write(mark("a-ended"), "").unwrap();
+    let (json_b, stderr_b) = b.join().unwrap();
+    assert_eq!((total(&json_a), total(&json_b)), (1, 1), "a: {stderr_a}\nb: {stderr_b}");
+}
+
+/// Two runs at once in `a` and `b`, each writing one report of one test to the `test-results` above
+/// both, and both reports written before either run reads. `names_report` passes each command its
+/// report's path; `names_test` names in each report a test file only its own folder has.
+fn two_runs_sharing_a_report_folder(names_report: bool, names_test: bool) -> [(serde_json::Value, String); 2] {
+    let (dir, root) = git_repo();
+    for p in ["a", "b"] {
+        std::fs::create_dir(root.join(p)).unwrap();
+        std::fs::write(root.join(p).join(format!("{p}.test.js")), "").unwrap();
+    }
+    let home = dir.path().to_path_buf();
+    let mark = |name: &str| home.join(name).display().to_string();
+    let wait = |name: &str| format!("i=0; while [ ! -e {} ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done", mark(name));
+    let write = |p: &str| {
+        let report = if names_test { JUNIT_ONE_PASS.replace("<testcase", &format!(r#"<testcase file="{p}.test.js""#)) } else { JUNIT_ONE_PASS.to_string() };
+        format!("mkdir -p ../test-results && echo '{report}' > ../test-results/junit-{p}.xml")
+    };
+    let run = |p: &str, script: String| {
+        let (cwd, home, output) = (root.join(p), home.clone(), format!("--junitxml=../test-results/junit-{p}.xml"));
+        std::thread::spawn(move || {
+            let mut args = vec!["test", "--format", "json", "--", "sh", "-c", &script];
+            args.extend(names_report.then_some(output.as_str()));
+            let out = gaffer_in(&cwd, &home, &args).output().unwrap();
+            (serde_json::from_slice(&out.stdout).unwrap(), String::from_utf8_lossy(&out.stderr).into_owned())
+        })
+    };
+    let a = run("a", format!("touch {}; {}; {}; touch {}", mark("a-started"), wait("b-wrote"), write("a"), mark("a-wrote")));
+    assert!(Command::new("sh").args(["-c", &wait("a-started")]).status().unwrap().success());
     // b outlives a's read, so a sees it running; b started while a ran, so b saw a.
-    let script = format!("{}; touch {}; {}; sleep 1", write("b"), mark("b-wrote"), wait("a-wrote"));
-    let (_, stderr_b) = json_run(&root.join("b"), dir.path(), &script);
-    let (_, stderr_a) = a.join().unwrap();
-    for stderr in [stderr_a, stderr_b] {
+    let b = run("b", format!("{}; touch {}; {}; sleep 1", write("b"), mark("b-wrote"), wait("a-wrote")));
+    [a.join().unwrap(), b.join().unwrap()]
+}
+
+/// GAF-1105 AC5: two runs at once in two folders whose reports are found at the repository root,
+/// above both, each warn that their counts may include the other's tests when nothing tells the
+/// reports apart.
+#[test]
+fn two_runs_reading_reports_above_their_folders_warn() {
+    for (_, stderr) in two_runs_sharing_a_report_folder(false, false) {
         assert!(stderr.contains("counts may include"), "stderr: {stderr}");
     }
+}
+
+/// GAF-1112 AC1: two runs at once that write to one folder above both each count only their own
+/// report: the one their command names, or whose test files are in their folder.
+#[test]
+fn two_runs_sharing_a_report_folder_each_count_their_own_report() {
+    for (names_report, names_test) in [(true, false), (false, true)] {
+        for (json, stderr) in two_runs_sharing_a_report_folder(names_report, names_test) {
+            assert_eq!(total(&json), 1, "names_report: {names_report}; stderr: {stderr}");
+            assert!(!stderr.contains("counts may include"), "names_report: {names_report}; stderr: {stderr}");
+        }
+    }
+}
+
+/// GAF-1109 AC1: a Jest or Vitest run at the root leaves out the tests of a fixture or example
+/// project, unless the command names it, and passes the command on unchanged.
+#[test]
+fn a_root_jest_run_leaves_out_the_tests_of_example_projects() {
+    let (dir, root) = git_repo();
+    let files = ["src/a.test.js", "examples/app/b.test.js", "src/__fixtures__/data/c.test.js"];
+    for file in files {
+        std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+        std::fs::write(root.join(file), "").unwrap();
+    }
+    for project in [".", "examples/app"] {
+        std::fs::write(root.join(project).join("package.json"), r#"{"devDependencies":{"jest":"*"}}"#).unwrap();
+    }
+    let result = |file: &str| format!(r#"{{"name":"{}","startTime":0,"endTime":1,"assertionResults":[{{"title":"t","fullName":"t","status":"passed","failureMessages":[]}}]}}"#, root.join(file).display());
+    let jest = JEST_ONE_PASS.replace(r#"{"name":"/p/a.test.js","startTime":0,"endTime":1,"assertionResults":[{"title":"a","fullName":"a","status":"passed","failureMessages":[]}]}"#, &files.map(result).join(","));
+    let junit = |by: &str| {
+        let cases: String = files.iter().map(|f| format!(r#"<testcase name="t" classname="{f}" file="{f}" time="0.1"/>"#)).collect();
+        format!(r#"<testsuites name="{by} tests" tests="3"><testsuite name="s" tests="3">{cases}</testsuite></testsuites>"#)
+    };
+    // Copied from a file, so the command does not name the example folder.
+    let write = |report: &str, name: &str| {
+        std::fs::write(dir.path().join(name), report).unwrap();
+        format!("mkdir -p .gaffer/reports && cp {} .gaffer/reports/", dir.path().join(name).display())
+    };
+    // A folder with no package.json or runner config is part of the root's own suite, whatever its name.
+    for (report, name) in [(&jest, "jest.json"), (&junit("jest"), "junit.xml"), (&junit("vitest"), "junit.xml")] {
+        let (json, stderr) = json_run(&root, dir.path(), &write(report, name));
+        assert_eq!(total(&json), 2, "stderr: {stderr}");
+        assert!(stderr.contains("Left out 1 test(s) of fixture, example or submodule projects: examples/app."), "stderr: {stderr}");
+    }
+    let (json, stderr) = json_run(&root, dir.path(), &format!("true examples; {}", write(&jest, "jest.json")));
+    assert_eq!(total(&json), 3, "stderr: {stderr}");
+    // Another runner's report is not filtered.
+    let (json, stderr) = json_run(&root, dir.path(), &write(&junit("mocha"), "junit.xml"));
+    assert_eq!(total(&json), 3, "stderr: {stderr}");
+    // `--affected` picked the example's test, for a change to it or its source, and then ran the whole command. A deleted file keeps the project's tests too.
+    std::fs::write(root.join("examples/app/b.js"), "").unwrap();
+    let script = write(&jest, "jest.json");
+    for changed in [files[1], "examples/app/b.js", "examples/app/deleted.js"] {
+        let args = ["test", "--affected", "--files", changed, "package.json", "--format", "json", "--", "sh", "-c", &script];
+        let out = gaffer_in(&root, dir.path(), &args).output().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(total(&json), 3, "{changed}; stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+/// GAF-1109: a failed test of an example project stays out of the counts, but is listed as a failure
+/// and fails `--fail-on new`, also when the report holds no other test.
+#[test]
+fn a_failed_test_of_an_example_project_is_still_listed() {
+    let (dir, root) = git_repo();
+    std::fs::create_dir_all(root.join("examples/app")).unwrap();
+    std::fs::write(root.join("examples/app/package.json"), "{}").unwrap();
+    let own = r#"<testcase name="ok" classname="src/a.test.js" file="src/a.test.js"/>"#;
+    let failed = r#"<testcase name="breaks" classname="b" file="examples/app/b.test.js"><failure message="expected 2 to be 3"/></testcase>"#;
+    for (cases, passed) in [(format!("{own}{failed}"), 1), (failed.to_string(), 0)] {
+        let report = format!(r#"<testsuites name="jest tests"><testsuite name="s">{cases}</testsuite></testsuites>"#);
+        std::fs::write(dir.path().join("junit.xml"), report).unwrap();
+        let script = format!("mkdir -p .gaffer/reports && cp {} .gaffer/reports/; exit 1", dir.path().join("junit.xml").display());
+
+        let (json, stderr) = json_run(&root, dir.path(), &script);
+        assert_eq!((json["summary"]["passed"].as_i64(), json["summary"]["failed"].as_i64()), (Some(passed), Some(0)), "stderr: {stderr}");
+        assert_eq!(json["failures"][0]["file"], "examples/app/b.test.js", "{json}");
+
+        let out = gaffer_in(&root, dir.path(), &["test", "--fail-on", "new", "--", "sh", "-c", &script]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+        assert!(stderr.contains("breaks") && stderr.contains("Left out 1 test(s) (1 failed, listed as failures above)"), "stderr: {stderr}");
+        assert!(!stderr.contains("no failed tests in the report") && !stderr.contains("read no test results"), "stderr: {stderr}");
+    }
+}
+
+/// GAF-1109: when `--affected` selects more tests than it lists, an example's tests all count.
+#[test]
+fn an_affected_run_over_the_cap_leaves_out_no_example_test() {
+    let (dir, root) = git_repo();
+    std::fs::create_dir_all(root.join("examples/app")).unwrap();
+    std::fs::write(root.join("examples/app/package.json"), r#"{"devDependencies":{"jest":"*"}}"#).unwrap();
+    let changed: Vec<String> = (0..101).map(|i| format!("a{i}.test.js")).collect();
+    changed.iter().for_each(|f| std::fs::write(root.join(f), "").unwrap());
+    std::fs::write(dir.path().join("jest.json"), JEST_ONE_PASS.replace("/p/a.test.js", &root.join("examples/app/z.test.js").display().to_string())).unwrap();
+    let script = format!("mkdir -p .gaffer/reports && cp {} .gaffer/reports/", dir.path().join("jest.json").display());
+    let mut args = vec!["test", "--affected", "--format", "json", "--files"];
+    args.extend(changed.iter().map(String::as_str));
+    args.extend(["--", "sh", "-c", &script]);
+    let out = gaffer_in(&root, dir.path(), &args).output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(total(&json), 1, "stderr: {}", String::from_utf8_lossy(&out.stderr));
 }
 
 /// GAF-1103 AC5: `gaffer doctor | head -1` exits quietly when the reader has closed the pipe.
@@ -697,6 +998,9 @@ fn assert_signal_interrupts_the_run(signal: &str, expected_code: i32) {
     let db = Database::open(&dir.path().join(".gaffer").join("data.db")).unwrap();
     assert_eq!(db.get_run_count_by_status(RunStatus::Interrupted).unwrap(), 1, "SIG{signal}");
     assert_eq!(db.get_run_count_by_status(RunStatus::Running).unwrap(), 0, "SIG{signal}");
+    let runs = gaffer_in(dir.path(), dir.path(), &["query", "--data-dir", dir.path().to_str().unwrap(), "runs", "--pretty"]).env("NO_COLOR", "1").output().unwrap();
+    let runs = String::from_utf8_lossy(&runs.stderr).into_owned();
+    assert!(runs.trim_end().ends_with("(interrupted, no results read)") && !runs.contains("0 passed"), "{runs}");
 }
 
 /// `git` in `dir` with the hook's `GIT_*` variables removed, so it never touches the real repo.
@@ -717,10 +1021,10 @@ fn git_in(dir: &std::path::Path, args: &[&str]) {
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
 }
 
-/// `gaffer <args>` in `dir`: no token, no global config, no hook `GIT_*` variables.
+/// `gaffer <args>` in `dir`: no token, no global config, no hook `GIT_*` variables, no CI branch or commit.
 fn gaffer_in(dir: &std::path::Path, home: &std::path::Path, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaffer"));
-    for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("GIT_") || key.starts_with("GAFFER_")) {
+    for (key, _) in std::env::vars().filter(|(key, _)| ["GIT_", "GAFFER_", "GITHUB_"].iter().any(|p| key.starts_with(p))) {
         cmd.env_remove(key);
     }
     cmd.current_dir(dir).env("XDG_CONFIG_HOME", home).env_remove("ACTIONS_ID_TOKEN_REQUEST_URL").args(args);
@@ -862,6 +1166,34 @@ fn a_report_found_at_the_root_keeps_the_command_folders_package() {
     assert!(names.iter().all(|n| n.starts_with("pkg")), "{names:?}");
 }
 
+/// GAF-1113: `dotnet test --results-directory <root>/TestResults` writes every project's TRX in one
+/// folder. Each test takes the project its assembly was built in, so same-named tests stay two.
+#[test]
+fn same_named_dotnet_tests_reported_at_the_root_stay_two_tests() {
+    let (dir, root) = git_repo();
+    let trx = |project: &str| {
+        let dll = root.join(project).join("bin/Debug/net8.0").join(format!("{project}.dll"));
+        format!(
+            r#"<TestRun id="r" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><Results><UnitTestResult testId="t" testName="Shop.SharedTests.Same_name" outcome="Passed" duration="00:00:00.001"/></Results><TestDefinitions><UnitTest name="Shop.SharedTests.Same_name" id="t"><TestMethod codeBase="{}" className="Shop.SharedTests" name="Same_name"/></UnitTest></TestDefinitions></TestRun>"#,
+            dll.display().to_string().replace('&', "&amp;")
+        )
+    };
+    for project in ["A.Tests", "R&D.Tests"] {
+        std::fs::create_dir(root.join(project)).unwrap();
+        std::fs::write(root.join(project).join(format!("{project}.csproj")), "").unwrap();
+        std::fs::write(root.join(project).join("out.txt"), trx(project)).unwrap();
+    }
+    let (json, stderr) = json_run(&root, dir.path(), "mkdir TestResults && cp A.Tests/out.txt TestResults/a.trx && cp 'R&D.Tests/out.txt' TestResults/b.trx");
+    assert_eq!(total(&json), 2, "stderr: {stderr}");
+    let (json, stderr) = json_run(&root.join("A.Tests"), dir.path(), "mkdir TestResults && cp out.txt TestResults/a.trx");
+    assert_eq!(total(&json), 1, "stderr: {stderr}");
+    let out = gaffer_in(&root, dir.path(), &["query", "history", "Same_name"]).output().unwrap();
+    let history: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mut names: Vec<&str> = history.as_array().unwrap().iter().map(|h| h["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["A.Tests > Shop.SharedTests > Same_name", "A.Tests > Shop.SharedTests > Same_name", "R&D.Tests > Shop.SharedTests > Same_name"]);
+}
+
 /// GAF-1103 AC3: a run at the root that reads only its own report while another run works in a
 /// package folder below it gives no warning that its counts may include the other run's tests.
 #[test]
@@ -999,4 +1331,525 @@ fn doctor_in_a_subfolder_names_the_repository_root_and_its_runners() {
     let root_line = stdout.lines().find(|l| l.contains("Root")).unwrap_or_else(|| panic!("stdout: {stdout}"));
     assert!(root_line.trim_end().ends_with(&root.display().to_string()), "stdout: {stdout}");
     assert!(stdout.contains("maven (pom.xml)"), "stdout: {stdout}");
+}
+
+/// GAF-1111: a git hook of another repository exports `GIT_*` variables that name it; gaffer
+/// still finds the root, the branch, the commit and the store of the project it runs in.
+#[test]
+fn inside_another_repos_git_hook_the_projects_own_repository_is_used() {
+    let (dir, root) = git_repo();
+    git_in(&root, &["checkout", "-q", "-b", "project-branch"]);
+    std::fs::create_dir(root.join("docs")).unwrap();
+    let (_hook_dir, hook) = git_repo();
+    git_in(&hook, &["checkout", "-q", "-b", "hook-branch"]);
+    let in_hook = |args: &[&str]| {
+        gaffer_in(&root.join("docs"), dir.path(), args)
+            .env("GIT_DIR", hook.join(".git"))
+            .env("GIT_WORK_TREE", &hook)
+            .env("GIT_INDEX_FILE", hook.join(".git/index"))
+            .env("GIT_COMMON_DIR", hook.join(".git"))
+            .env("GIT_OBJECT_DIRECTORY", hook.join(".git/objects"))
+            .env("GIT_PREFIX", "")
+            .env("NO_COLOR", "1")
+            .env_remove("GITHUB_HEAD_REF")
+            .env_remove("GITHUB_REF_NAME")
+            .env_remove("GITHUB_SHA")
+            .output()
+            .unwrap()
+    };
+
+    let out = in_hook(&["doctor"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let root_line = stdout.lines().find(|l| l.contains("Root")).unwrap_or_else(|| panic!("stdout: {stdout}"));
+    assert!(root_line.trim_end().ends_with(&root.display().to_string()), "stdout: {stdout}");
+
+    let out = in_hook(&["test", "--", "sh", "-c", &format!("mkdir -p test-reports && echo '{JUNIT_ONE_PASS}' > test-reports/junit.xml")]);
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let db = Database::open(&root.join(".git/gaffer/data.db")).unwrap();
+    let runs = db.get_recent_runs(10).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].branch.as_deref(), Some("project-branch"));
+    let head = std::fs::read_to_string(root.join(".git/refs/heads/project-branch")).unwrap();
+    assert_eq!(runs[0].commit_sha.as_deref(), Some(head.trim()));
+}
+
+/// A Vitest-style repo on `main` where `src/a.test.ts` imports `src/a.ts` and `src/b.test.ts`
+/// reads `src/a.ts` by path, which no import shows.
+fn vitest_repo() -> (tempfile::TempDir, std::path::PathBuf) {
+    let (dir, root) = git_repo();
+    std::fs::create_dir(root.join("src")).unwrap();
+    for (file, text) in [
+        ("package.json", r#"{"devDependencies":{"vitest":"1"}}"#),
+        ("vitest.config.ts", ""),
+        (".gitignore", ".gaffer/\ntest-results/\n"),
+        ("src/a.ts", "export const a = 1\n"),
+        ("src/a.test.ts", "import { a } from './a'\n"),
+        ("src/b.test.ts", "readFileSync('src/a.ts')\n"),
+    ] {
+        std::fs::write(root.join(file), text).unwrap();
+    }
+    git_in(&root, &["branch", "-M", "main"]);
+    git_in(&root, &["add", "."]);
+    git_in(&root, &["commit", "-q", "-m", "tests"]);
+    (dir, root)
+}
+
+/// A script that writes a report where each `(file, passed)` holds one test.
+fn vitest_script(tests: &[(&str, bool)]) -> String {
+    let suites: String = tests
+        .iter()
+        .map(|(file, passed)| {
+            let failure = if *passed { "" } else { r#"<failure message="broken"/>"# };
+            format!(r#"<testsuite name="{file}"><testcase classname="{file}" name="works" time="0.001">{failure}</testcase></testsuite>"#)
+        })
+        .collect();
+    format!(r#"mkdir -p test-results && echo '<testsuites name="vitest tests">{suites}</testsuites>' > test-results/junit.xml"#)
+}
+
+/// `gaffer query selection` in `dir`.
+fn query_selection(dir: &std::path::Path, home: &std::path::Path) -> serde_json::Value {
+    let out = gaffer_in(dir, home, &["query", "selection"]).output().unwrap();
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}; stderr: {}", String::from_utf8_lossy(&out.stderr)))
+}
+
+/// GAF-1057: a full run stores which failed tests `--affected` would have skipped, for committed
+/// and uncommitted changes, and leaves the selection as it was.
+#[test]
+fn a_full_run_records_the_failed_test_affected_would_have_skipped() {
+    let (dir, root) = vitest_repo();
+    let (json, stderr) = json_run(&root, dir.path(), &vitest_script(&[("src/a.test.ts", true), ("src/b.test.ts", true)]));
+    assert!(json.get("selection_audit").is_none(), "nothing changed on main: {json}");
+    assert!(!stderr.contains("--affected"), "stderr: {stderr}");
+
+    git_in(&root, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(root.join("src/a.ts"), "export const a = 2\n").unwrap();
+    git_in(&root, &["commit", "-qam", "change a"]);
+    std::fs::write(root.join("notes.md"), "uncommitted").unwrap();
+    let selection = || {
+        let out = gaffer_in(&root, dir.path(), &["test", "--affected", "--dry-run", "--format", "json"]).output().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let before = selection();
+    assert_eq!(before["affected"].as_array().unwrap().iter().map(|t| &t["test_file"]).collect::<Vec<_>>(), ["src/a.test.ts"], "{before}");
+
+    let (json, stderr) = json_run(&root, dir.path(), &vitest_script(&[("src/a.test.ts", false), ("src/b.test.ts", false)]));
+    let audit = serde_json::json!({
+        "changed_files": ["notes.md", "src/a.ts"],
+        "selected": 1,
+        "failed": 2,
+        "missed": 1,
+        "unplaced": 0,
+        "missed_tests": [{ "name": "src/b.test.ts > works", "file": "src/b.test.ts", "classification": "new" }],
+    });
+    assert_eq!(json["selection_audit"], audit, "stderr: {stderr}");
+    assert!(!stderr.contains("--affected"), "stderr: {stderr}");
+    assert_eq!(selection(), before, "an audited run must not change what --affected selects");
+
+    let report = query_selection(&root, dir.path());
+    assert_eq!((&report["runs_audited"], &report["runs_that_could_miss"], &report["runs_with_miss"]), (&1.into(), &1.into(), &1.into()), "{report}");
+    assert_eq!(report["misses"][0]["branch"], "feature");
+    assert_eq!(report["misses"][0]["changed_files"], audit["changed_files"]);
+    assert_eq!(report["misses"][0]["missed_tests"], audit["missed_tests"]);
+
+    let out = gaffer_in(&root, dir.path(), &["query", "selection", "--pretty"]).env("NO_COLOR", "1").output().unwrap();
+    let pretty = String::from_utf8_lossy(&out.stderr);
+    assert!(pretty.contains("1 run audited, 1 with a failed test that --affected would have skipped"), "{pretty}");
+    assert!(pretty.contains("src/b.test.ts > works") && pretty.contains("changed: notes.md, src/a.ts"), "{pretty}");
+}
+
+/// GAF-1057: a test that already failed on main is no evidence against the selection, and a run
+/// where `--affected` would have run everything cannot miss.
+#[test]
+fn a_failure_from_before_the_change_or_a_run_everything_change_is_no_miss() {
+    let (dir, root) = vitest_repo();
+    let failing = vitest_script(&[("src/a.test.ts", true), ("src/b.test.ts", false)]);
+    json_run(&root, dir.path(), &failing);
+    std::fs::write(root.join("src/a.ts"), "export const a = 2\n").unwrap();
+    let (json, stderr) = json_run(&root, dir.path(), &failing);
+    assert_eq!((&json["selection_audit"]["failed"], &json["selection_audit"]["missed"]), (&1.into(), &0.into()), "{json}; stderr: {stderr}");
+
+    std::fs::write(root.join("package.json"), r#"{"devDependencies":{"vitest":"2"}}"#).unwrap();
+    let (json, stderr) = json_run(&root, dir.path(), &vitest_script(&[("src/a.test.ts", false)]));
+    assert_eq!((&json["selection_audit"]["selected"], &json["selection_audit"]["missed"]), (&serde_json::Value::Null, &0.into()), "{json}; stderr: {stderr}");
+
+    let report = query_selection(&root, dir.path());
+    assert_eq!((&report["runs_audited"], &report["runs_that_could_miss"], &report["runs_with_miss"]), (&2.into(), &1.into(), &0.into()), "{report}");
+}
+
+/// GAF-1057: the audit reads the run's failure list, which keeps a failed test of an example
+/// project that the counts leave out (GAF-1109). `--affected` would have skipped it.
+#[test]
+fn a_failed_test_of_an_example_project_is_a_miss() {
+    let (dir, root) = vitest_repo();
+    std::fs::create_dir_all(root.join("examples/app")).unwrap();
+    std::fs::write(root.join("examples/app/package.json"), "{}").unwrap();
+    std::fs::write(root.join("examples/app/c.test.ts"), "").unwrap();
+    git_in(&root, &["add", "."]);
+    git_in(&root, &["commit", "-q", "-m", "example"]);
+    std::fs::write(root.join("src/a.ts"), "export const a = 2\n").unwrap();
+    let example = ("examples/app/c.test.ts", false);
+    for tests in [&[("src/a.test.ts", true), example][..], &[example]] {
+        // From a script file, so the command does not name the example folder.
+        std::fs::write(dir.path().join("run.sh"), vitest_script(tests)).unwrap();
+        let (json, stderr) = json_run(&root, dir.path(), &format!("sh {}", dir.path().join("run.sh").display()));
+        assert_eq!(json["summary"]["failed"], 0, "{json}");
+        let audit = &json["selection_audit"];
+        assert_eq!((&audit["failed"], &audit["missed"], &audit["unplaced"]), (&1.into(), &1.into(), &0.into()), "{json}; stderr: {stderr}");
+        assert_eq!(audit["missed_tests"][0]["file"], example.0);
+    }
+}
+
+/// GAF-1057: an `--affected` run, a run outside git and a run with no base to compare against
+/// are not audited, and say nothing about it.
+#[test]
+fn a_run_with_nothing_to_compare_is_not_audited() {
+    let (dir, root) = vitest_repo();
+    std::fs::write(root.join("src/a.ts"), "export const a = 2\n").unwrap();
+    let script = vitest_script(&[("src/a.test.ts", false)]);
+    let out = gaffer_in(&root, dir.path(), &["test", "--format", "json", "--affected", "--", "sh", "-c", &script]).output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json.get("selection_audit").is_none() && total(&json) == 1, "{json}");
+
+    git_in(&root, &["branch", "-M", "trunk"]);
+    let plain = tempfile::TempDir::new().unwrap();
+    for project in [root.as_path(), plain.path()] {
+        let (json, stderr) = json_run(project, dir.path(), &script);
+        assert!(json.get("selection_audit").is_none() && total(&json) == 1, "{json}");
+        assert!(!stderr.contains("--affected"), "stderr: {stderr}");
+    }
+}
+
+/// GAF-1057: when git cannot list the changes, the run prints one warning and keeps its exit code.
+#[test]
+fn an_audit_that_fails_prints_one_warning_and_keeps_the_exit_code() {
+    let (dir, root) = vitest_repo();
+    std::fs::write(root.join(".git/index"), "broken").unwrap();
+    for code in [0, 3] {
+        let script = format!("{}; exit {code}", vitest_script(&[("src/a.test.ts", true)]));
+        let out = gaffer_in(&root, dir.path(), &["test", "--format", "json", "--", "sh", "-c", &script]).output().unwrap();
+        let (json, stderr) = (serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(code), "{stderr}");
+        assert!(json.get("selection_audit").is_none() && total(&json) == 1, "{json}");
+        assert_eq!(stderr.matches("could not check what --affected would have selected").count(), 1, "{stderr}");
+    }
+}
+
+/// A folder for the front of `PATH` whose `git` does `act` when gaffer's selection calls it, after
+/// writing the selection's process id to `<folder>/pid`, and is the real git for everyone else.
+#[cfg(unix)]
+fn git_in_selection(act: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let real = std::env::split_paths(&path).map(|d| d.join("git")).find(|g| g.is_file()).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$(ps -o args= -p $PPID)\" in *' affected-tests '*) echo $PPID > '{0}/pid.new'; mv '{0}/pid.new' '{0}/pid'; {act};; esac\nexec '{1}' \"$@\"\n",
+        dir.path().display(),
+        real.display()
+    );
+    std::fs::write(dir.path().join("git"), script).unwrap();
+    std::fs::set_permissions(dir.path().join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+/// Wait for the selection of `git_in_selection` to be gone.
+#[cfg(unix)]
+fn assert_selection_ended(shim: &std::path::Path) {
+    let pid = std::fs::read_to_string(shim.join("pid")).unwrap();
+    let alive = || Command::new("ps").args(["-p", pid.trim()]).output().unwrap().status.success();
+    let ended = (0..50).any(|_| !alive() || { std::thread::sleep(std::time::Duration::from_millis(100)); false });
+    assert!(ended, "the selection outlived gaffer");
+}
+
+/// GAF-1057: whatever goes wrong in the audit, the run's exit code, the command's own output and
+/// the summary are those of a run without it. A selection that hangs is dropped with no word.
+#[cfg(unix)]
+#[test]
+fn a_broken_audit_changes_nothing_else_about_the_run() {
+    let script = format!("{}; echo to-stdout; echo to-stderr >&2; exit 3", vitest_script(&[("src/a.test.ts", true), ("src/b.test.ts", false)]));
+    let warning = "could not check what --affected would have selected";
+    // A broken index also stops the dirty check every run makes.
+    let dirty_check = "flaky detection skips this run";
+    // The run with `PATH` as `path`: its stdout, and its stderr less the audit's warnings and the time it took.
+    let run = |path: Option<&std::ffi::OsStr>, change: bool, break_index: bool| {
+        let (dir, root) = vitest_repo();
+        if change {
+            std::fs::write(root.join("src/a.ts"), "export const a = 2\n").unwrap();
+        }
+        if break_index {
+            std::fs::write(root.join(".git/index"), "broken").unwrap();
+        }
+        let mut cmd = gaffer_in(&root, dir.path(), &["test", "--", "/bin/sh", "-c", &script]);
+        if let Some(path) = path {
+            cmd.env("PATH", path);
+        }
+        let started = std::time::Instant::now();
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(3), "{stderr}");
+        assert!(started.elapsed().as_secs() < 30, "the run waited for the selection");
+        let is_time = |word: &str| word.strip_suffix('s').is_some_and(|n| n.parse::<f64>().is_ok());
+        let rest: Vec<String> = stderr.lines().filter(|l| !l.contains(warning) && !l.contains(dirty_check)).map(|l| l.split(' ').filter(|w| !is_time(w)).collect::<Vec<_>>().join(" ")).collect();
+        let audited = query_selection(&root, dir.path())["runs_audited"].as_u64().unwrap();
+        (String::from_utf8(out.stdout).unwrap(), rest, stderr.matches(warning).count(), audited)
+    };
+    let with_shim = |shim: &tempfile::TempDir| {
+        let path = std::env::var_os("PATH").unwrap();
+        std::env::join_paths(std::iter::once(shim.path().to_path_buf()).chain(std::env::split_paths(&path))).unwrap()
+    };
+
+    let (stdout, summary, warnings, audited) = run(None, false, false);
+    assert_eq!((stdout.as_str(), warnings, audited), ("to-stdout\n", 0, 0));
+    assert!(summary.iter().any(|l| l.contains("1 passed  1 failed")) && summary.contains(&"to-stderr".to_string()), "{summary:?}");
+
+    let hangs = git_in_selection("exec sleep 60");
+    assert_eq!(run(Some(&with_shim(&hangs)), true, false), (stdout.clone(), summary.clone(), 0, 0), "the selection hangs");
+    assert_selection_ended(hangs.path());
+    let dies = git_in_selection("kill -9 $PPID");
+    assert_eq!(run(Some(&with_shim(&dies)), true, false), (stdout.clone(), summary.clone(), 1, 0), "the selection dies");
+    assert_eq!(run(None, true, true), (stdout.clone(), summary.clone(), 1, 0), "git fails");
+
+    let no_git = tempfile::TempDir::new().unwrap();
+    std::os::unix::fs::symlink("/bin/mkdir", no_git.path().join("mkdir")).unwrap();
+    let (out, rest, warnings, _) = run(Some(no_git.path().as_os_str()), true, false);
+    assert_eq!((out, warnings), (stdout, 0), "git is missing");
+    assert!(rest.iter().any(|l| l.contains("1 passed  1 failed")), "{rest:?}");
+}
+
+/// GAF-1138: the test command does not wait for the audit's git, and a git still going 2 seconds
+/// after the tests costs the run its audit and nothing else.
+#[cfg(unix)]
+#[test]
+fn slow_git_does_not_hold_up_the_test_command() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, root) = vitest_repo();
+    std::fs::write(root.join("src/a.ts"), "export const a = 2\n").unwrap();
+    let path = std::env::var_os("PATH").unwrap();
+    let real = std::env::split_paths(&path).map(|d| d.join("git")).find(|g| g.is_file()).unwrap();
+    let shim = tempfile::TempDir::new().unwrap();
+    // Only the audit lists untracked files.
+    let script = format!("#!/bin/sh\ncase \"$*\" in *ls-files\\ --others*) touch '{}/slow'; exec sleep 20;; esac\nexec '{}' \"$@\"\n", shim.path().display(), real.display());
+    std::fs::write(shim.path().join("git"), script).unwrap();
+    std::fs::set_permissions(shim.path().join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(shim.path().to_path_buf()).chain(std::env::split_paths(&path))).unwrap();
+
+    let started_file = dir.path().join("started");
+    let script = format!("touch '{}'; {}; echo to-stdout; exit 3", started_file.display(), vitest_script(&[("src/a.test.ts", false)]));
+    let started = std::time::SystemTime::now();
+    let out = gaffer_in(&root, dir.path(), &["test", "--", "sh", "-c", &script]).env("PATH", path).output().unwrap();
+    let total = started.elapsed().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(shim.path().join("slow").exists(), "the audit ran no slow git; stderr: {stderr}");
+    let delay = std::fs::metadata(&started_file).unwrap().modified().unwrap().duration_since(started).unwrap_or_default();
+    // Well under the 20 seconds git takes, and well over what a busy machine adds.
+    assert!(delay.as_secs() < 10, "the test command started after {delay:?}");
+    assert!(total.as_secs() < 15, "the run took {total:?}");
+    assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).as_ref()), (Some(3), "to-stdout\n"), "{stderr}");
+    assert!(stderr.contains("0 passed  1 failed") && !stderr.contains("--affected"), "{stderr}");
+    assert_eq!(query_selection(&root, dir.path())["runs_audited"], 0);
+}
+
+/// GAF-1057: Ctrl-C while gaffer waits for a hung selection stops the selection too.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_run_leaves_no_selection_behind() {
+    let (dir, root) = vitest_repo();
+    std::fs::write(root.join("src/a.ts"), "export const a = 2\n").unwrap();
+    let shim = git_in_selection("exec sleep 60");
+    let path = std::env::join_paths(std::iter::once(shim.path().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    // The command ends once the selection hangs, so the signal comes while gaffer waits for it.
+    let script = format!("while [ ! -f '{}/pid' ]; do sleep 0.05; done; {}", shim.path().display(), vitest_script(&[("src/a.test.ts", true)]));
+    let mut gaffer = gaffer_in(&root, dir.path(), &["test", "--", "sh", "-c", &script]).env("PATH", path).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    while !root.join("test-results/junit.xml").is_file() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(Command::new("kill").args(["-INT", &gaffer.id().to_string()]).status().unwrap().success());
+    assert_eq!(gaffer.wait().unwrap().code(), Some(130));
+    assert_selection_ended(shim.path());
+}
+
+/// GAF-1117: Gradle's stack trace starts with the failure message, so the message is printed once.
+#[test]
+fn show_errors_prints_a_gradle_message_once() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let report = r#"<testsuite name="AppTest"><testcase name="adds()" classname="AppTest"><failure message="Error: expected 5">Error: expected 5
+	at AppTest.adds(AppTest.java:9)
+</failure></testcase><testcase name="other()" classname="AppTest"><failure message="own message">at Other.java:1</failure></testcase></testsuite>"#;
+    std::fs::write(dir.path().join("r.xml"), report).unwrap();
+    let out = gaffer_in(dir.path(), dir.path(), &["test", "--show-errors", "--", "sh", "-c", "mkdir test-reports; cp r.xml test-reports/junit.xml; exit 1"]).env("NO_COLOR", "1").output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let errors = stderr.split("Errors: 2 failed tests").nth(1).unwrap_or_else(|| panic!("{stderr}"));
+    assert_eq!(errors.matches("Error: expected 5").count(), 1, "{stderr}");
+    for kept in ["at AppTest.adds(AppTest.java:9)", "own message", "at Other.java:1"] {
+        assert!(errors.contains(kept), "{kept}: {stderr}");
+    }
+}
+
+/// GAF-1117: `dotnet test --filter` that matches nothing exits 0 and writes a TRX with no test.
+#[test]
+fn a_report_with_no_tests_says_the_filter_may_match_none() {
+    let hint = "The test report was read and lists no tests. If the command filters tests, the filter matched none.";
+    let trx = r#"<?xml version="1.0"?><TestRun xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010"><ResultSummary outcome="Completed"><Counters total="0"/></ResultSummary></TestRun>"#;
+    let stderr = run_human(&format!("mkdir TestResults && echo '{trx}' > TestResults/r.trx"));
+    assert!(stderr.contains("0 passed") && stderr.contains(hint), "stderr: {stderr}");
+    for other in ["true".to_string(), format!("mkdir test-reports && echo '{JUNIT_ONE_PASS}' > test-reports/junit.xml")] {
+        assert!(!run_human(&other).contains(hint), "{other}");
+    }
+}
+
+/// GAF-1117: a flaky failure moves the pass rate, so the line beside the delta does not say "no changes";
+/// and a run that delivered tests does not repeat that an earlier one did not.
+#[test]
+fn compare_and_delivery_lines_do_not_contradict_the_run() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join(".gitignore"), "test-reports/\n.gaffer/\n").unwrap();
+    git_in(&root, &["init", "-q", "-b", "main"]);
+    git_in(&root, &["add", "."]);
+    git_in(&root, &["commit", "-q", "-m", "one"]);
+    let run = |script: &str| {
+        let out = gaffer_in(&root, dir.path(), &["test", "--compare", "main", "--", "sh", "-c", script]).env("NO_COLOR", "1").output().unwrap();
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let report = |b: &str| format!(r#"mkdir -p test-reports; echo '<testsuite name="s"><testcase name="a" classname="s"/><testcase name="b" classname="s">{b}</testcase></testsuite>' > test-reports/junit.xml"#);
+    let fail = report(r#"<failure message="boom"/>"#);
+
+    assert!(run("true").contains("Delivery: 1 run in the last 7 days"));
+    let delivered = run(&report(""));
+    assert!(delivered.contains("Health: ") && !delivered.contains("Delivery:"), "{delivered}");
+    run(&fail);
+    run(&report(""));
+    git_in(&root, &["checkout", "-q", "-b", "feat"]);
+    git_in(&root, &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let flaky = run(&fail);
+    assert!(flaky.contains("vs main: no new or fixed failures  pass rate -50.0%"), "{flaky}");
+}
+
+const HAND_EDITED_CONFIG: &str = "# mine\n[project]\ntoken = \"gfr_fake\"\nteam = \"core\"\n\n[test]\nreport_patterns = [\"mine.xml\"]\n\n[other]\nkey = 1\n";
+
+/// GAF-1137: a second `gaffer init` leaves the config that is there alone, and says so.
+#[test]
+fn a_second_init_keeps_the_token_patterns_and_unknown_keys() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config = dir.path().join(".gaffer/config.toml");
+    let init = |args: &[&str]| {
+        let out = gaffer_in(dir.path(), dir.path(), args).env("NO_COLOR", "1").stdin(Stdio::null()).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    assert!(init(&["init"]).contains("Created:"));
+    std::fs::write(&config, HAND_EDITED_CONFIG).unwrap();
+
+    let stdout = init(&["init"]);
+    assert!(stdout.contains("Kept:") && stdout.contains("capture and sync") && !stdout.contains("Skipped connecting"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), HAND_EDITED_CONFIG);
+
+    let no_project = "# mine\n[test]\nreport_patterns = [\"mine.xml\"]\n";
+    std::fs::write(&config, no_project).unwrap();
+    init(&["init"]);
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), no_project);
+    std::fs::write(&config, HAND_EDITED_CONFIG).unwrap();
+
+    let stdout = init(&["init", "--api-url", "https://custom.example"]);
+    assert!(stdout.contains("Updated:"), "{stdout}");
+    let mut expected: toml::Table = HAND_EDITED_CONFIG.parse().unwrap();
+    expected["project"].as_table_mut().unwrap().insert("api_url".to_string(), "https://custom.example".into());
+    assert_eq!(std::fs::read_to_string(&config).unwrap().parse::<toml::Table>().unwrap(), expected);
+}
+
+/// GAF-1137: a config gaffer cannot parse is left as it is, before any login starts, and the
+/// error does not print the token.
+#[test]
+fn a_malformed_config_is_not_overwritten() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let broken = "[project]\ntoken = \"gfr_fake\n";
+    for (path, args) in [
+        (".gaffer/config.toml", &["init"][..]),
+        ("gaffer/config.toml", &["init", "--global"]),
+        ("gaffer/config.toml", &["login"]),
+    ] {
+        let config = dir.path().join(path);
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, broken).unwrap();
+        // The dead proxy keeps a regression from starting a login on the real server.
+        let out = gaffer_in(dir.path(), dir.path(), args).env("HTTPS_PROXY", "http://127.0.0.1:1").stdin(Stdio::null()).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?} {stderr}");
+        assert!(stderr.contains("config.toml") && stderr.contains("line 2") && !stderr.contains("gfr_fake"), "{args:?} {stderr}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), broken, "{args:?}");
+    }
+}
+
+/// GAF-1139: no command prints what is in a config it cannot parse, only where and why.
+#[test]
+fn a_malformed_config_is_never_quoted() {
+    let bodies = [
+        ("missing quote", "[project]\ntoken = gfr_LEAKED\"\n", "line 2, column 9"),
+        ("truncated", "[project]\ntoken = \"gfr_LEAKED", "line 2, column 20: not valid TOML"),
+        ("no key", "[project]\ngfr_LEAKED\n", "line 2"),
+        ("wrong shape", "project = \"gfr_LEAKED\"\n", "line 1, column 11: wrong type, expected struct"),
+        ("message in the value", "project = \"gfr_x, expected LEAKED\"\n", "line 1"),
+        ("duplicate key", "[project]\ngfr_LEAKED = 1\ngfr_LEAKED = 2\n", "line 3"),
+        ("dotted key", "gfr_LEAKED = 1\ngfr_LEAKED.b = 2\n", "line 2"),
+        ("duplicate header", "[gfr_LEAKED]\n[gfr_LEAKED]\n", "line 2"),
+        ("dotted header", "gfr_LEAKED = 1\n[gfr_LEAKED.b]\n", "line 2"),
+    ];
+    let (local, global, explicit) = (".gaffer/config.toml", "gaffer/config.toml", "explicit.toml");
+    let commands: [(&[&str], i32, &[&str]); 12] = [
+        (&["test", "--", "true"], 0, &[local, global]),
+        (&["test", "--config", explicit, "--", "true"], 0, &[explicit, global]),
+        (&["doctor"], 0, &[local, global]),
+        (&["doctor", "--config", explicit], 0, &[explicit, global]),
+        (&["sync"], 1, &[local, global]),
+        (&["sync", "--config", explicit], 1, &[explicit, global]),
+        (&["config", "list"], 0, &[local, global]),
+        (&["config", "--config", explicit, "list"], 0, &[explicit, global]),
+        (&["upload", explicit], 1, &[local, global]),
+        (&["init"], 1, &[local]),
+        (&["init", "--global"], 1, &[global]),
+        (&["login"], 1, &[global]),
+    ];
+    let mut wrong = Vec::new();
+    for (case, body, place) in bodies {
+        let dir = tempfile::TempDir::new().unwrap();
+        for path in [local, global, explicit] {
+            std::fs::create_dir_all(dir.path().join(path).parent().unwrap()).unwrap();
+            std::fs::write(dir.path().join(path), body).unwrap();
+        }
+        for (args, code, paths) in commands {
+            // The dead proxy keeps a regression from reaching the real server.
+            let out = gaffer_in(dir.path(), dir.path(), args).env("GAFFER_DEBUG", "1").env("HTTPS_PROXY", "http://127.0.0.1:1").stdin(Stdio::null()).output().unwrap();
+            let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            let named = paths.iter().all(|p| text.contains(p)) && text.contains(place);
+            if text.contains("LEAKED") || out.status.code() != Some(code) || !named {
+                wrong.push(format!("{case} {args:?} exit {:?}\n{text}", out.status.code()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// GAF-1137: the saved `api_url` stays in the file, so the new token has to come from that server.
+#[test]
+fn login_goes_to_the_saved_api_url() {
+    use std::io::{Read, Write};
+    let dir = tempfile::TempDir::new().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = dir.path().join("gaffer/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let saved = format!("[project]\napi_url = \"http://{}\"\n", listener.local_addr().unwrap());
+    std::fs::write(&config, &saved).unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0u8; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+
+    let out = gaffer_in(dir.path(), dir.path(), &["login"]).env("HTTPS_PROXY", "http://127.0.0.1:1").env("NO_PROXY", "127.0.0.1").output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("does not support the device authorization flow"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
 }

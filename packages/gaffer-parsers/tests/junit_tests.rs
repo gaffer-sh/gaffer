@@ -425,6 +425,7 @@ fn test_file_path_derived_from_python_classname() {
         ("tests.test_helpers.test_bar.TestX.TestNested", "tests/test_helpers/test_bar.py"),
         ("app.orders.orders_test.TestX", "app/orders/orders_test.py"),
         ("test_bar", "test_bar.py"),
+        ("my-pkg.tests.test_x.TestC", "my-pkg/tests/test_x.py"),
     ] {
         assert_eq!(derived_file_path(classname), expected, "classname {classname}");
     }
@@ -438,6 +439,8 @@ fn test_file_path_not_invented_for_non_python_classnames() {
         "gaffer-parsers::junit::test_x",
         "pytest",
         "tests..test_bar",
+        "core-lib.my-crate_test",
+        "tests.test_x.Test-C",
     ] {
         assert!(derived_file_path(classname).is_null(), "classname {classname}");
     }

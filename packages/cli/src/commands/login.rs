@@ -300,7 +300,8 @@ fn dashboard_url(origin: &str, project_id: &str) -> String {
 /// `gaffer login`: authenticate this machine and store the credential in the
 /// global config, so `gaffer test` works from any directory.
 pub fn run(api_url: Option<&str>, scope: &str) -> Result<()> {
-    let api_base = api_url.unwrap_or(DEFAULT_API_URL);
+    let saved_api_url = config::saved_global_api_url()?;
+    let api_base = api_url.or(saved_api_url.as_deref()).unwrap_or(DEFAULT_API_URL);
 
     let credential = authenticate(api_base, scope).map_err(|e| match e {
         DeviceFlowError::Unsupported => anyhow::anyhow!(
@@ -309,8 +310,7 @@ pub fn run(api_url: Option<&str>, scope: &str) -> Result<()> {
         DeviceFlowError::Failed(inner) => inner,
     })?;
 
-    let persist_api_url = if api_base != DEFAULT_API_URL { Some(api_base) } else { None };
-    config::write_global_config(Some(&credential.access_token), persist_api_url)
+    config::write_global_config(Some(&credential.access_token), api_url)
         .context("Failed to write global config")?;
 
     let global_path = config::global_config_path()

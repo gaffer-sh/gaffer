@@ -1,10 +1,29 @@
 //! Git metadata detection — branch name and commit SHA.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use gaffer_core::types::CiContext;
 use gaffer_core::upload::CommitMetadata;
+
+/// `git`, without the variables that name a repository: inside a git hook they point at
+/// the hook's repo, not at the directory git runs in. `GIT_CONFIG_*` stays, since CI
+/// passes `safe.directory` through it.
+fn git() -> Command {
+    let mut command = Command::new("git");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(key);
+    }
+    command
+}
 
 /// Detect the current git branch. CI env vars take priority.
 pub fn detect_branch() -> Option<String> {
@@ -41,7 +60,7 @@ fn branch_from(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     }
 
     // Fallback to local git
-    Command::new("git")
+    git()
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()
@@ -77,7 +96,7 @@ fn commit_from(env: impl Fn(&str) -> Option<String>) -> Option<String> {
         }
     }
 
-    Command::new("git")
+    git()
         .args(["rev-parse", "HEAD"])
         .output()
         .ok()
@@ -100,7 +119,7 @@ fn commit_from(env: impl Fn(&str) -> Option<String>) -> Option<String> {
 /// every run and would mark every run dirty.
 // shortcut: a new untracked source file between runs goes unseen; count untracked non-ignored files if that bites.
 pub fn detect_dirty() -> Option<bool> {
-    let output = Command::new("git")
+    let output = git()
         .args(["status", "--porcelain", "--untracked-files=no"])
         .output()
         .ok()?;
@@ -116,14 +135,11 @@ pub fn read_commit_metadata(sha: &str, dir: &Path) -> Option<CommitMetadata> {
     if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    let output = Command::new("git")
+    let output = git()
         .args(["-c", "log.showSignature=false", "log", "-1"])
         .arg(format!("--format={}", CommitMetadata::GIT_LOG_FORMAT))
         .arg(sha)
         .current_dir(dir)
-        // Inside a git hook these point at the hook's repo, not at `dir`.
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()
         .ok()?;
     if !output.status.success() {
@@ -134,7 +150,7 @@ pub fn read_commit_metadata(sha: &str, dir: &Path) -> Option<CommitMetadata> {
 
 /// The git toplevel holding `project_root`, else `project_root` itself.
 pub fn repo_root(project_root: &Path) -> PathBuf {
-    std::process::Command::new("git")
+    git()
         .arg("-C")
         .arg(project_root)
         .args(["rev-parse", "--show-toplevel"])
@@ -161,33 +177,41 @@ pub fn store_path(project_root: &Path, data_dir_given: bool) -> PathBuf {
 /// HEAD, plus untracked files, relative to `project_root` and only those under it.
 /// Returns the ref, and the files or why the base can't be used.
 pub fn changed_files(project_root: &Path, base: Option<&str>) -> (String, Result<Vec<String>, String>) {
+    changed_files_with(project_root, base, Command::output)
+}
+
+/// Runs a command to its end, as `Command::output` does.
+pub type Run = fn(&mut Command) -> std::io::Result<Output>;
+
+/// [`changed_files`], with each git command run by `run`.
+pub fn changed_files_with(project_root: &Path, base: Option<&str>, run: Run) -> (String, Result<Vec<String>, String>) {
     let base = match base {
         Some(base) => base.to_string(),
         None => ["origin/HEAD", "origin/main"]
             .into_iter()
-            .find(|r| commit_of(project_root, r).is_some())
+            .find(|r| commit_of(project_root, r, run).is_some())
             .unwrap_or("main")
             .to_string(),
     };
-    let files = diff_against(project_root, &base);
+    let files = diff_against(project_root, &base, run);
     (base, files)
 }
 
-fn diff_against(dir: &Path, base: &str) -> Result<Vec<String>, String> {
-    if git_stdout(dir, &["rev-parse", "--is-inside-work-tree"]).is_none() {
+fn diff_against(dir: &Path, base: &str, run: Run) -> Result<Vec<String>, String> {
+    if git_stdout(dir, &["rev-parse", "--is-inside-work-tree"], run).is_none() {
         return Err(format!("{} is not a git checkout", dir.display()));
     }
     let shallow_hint = || {
-        let shallow = git_stdout(dir, &["rev-parse", "--is-shallow-repository"]).is_some_and(|s| s.trim() == "true");
+        let shallow = git_stdout(dir, &["rev-parse", "--is-shallow-repository"], run).is_some_and(|s| s.trim() == "true");
         if shallow { "; this is a shallow clone: run `git fetch --unshallow` or fetch with a deeper `fetch-depth`" } else { "" }
     };
-    let commit = commit_of(dir, base).ok_or_else(|| format!("{base} does not resolve to a commit{}", shallow_hint()))?;
-    let merge_base = git_stdout(dir, &["merge-base", &commit, "HEAD"])
+    let commit = commit_of(dir, base, run).ok_or_else(|| format!("{base} does not resolve to a commit{}", shallow_hint()))?;
+    let merge_base = git_stdout(dir, &["merge-base", &commit, "HEAD"], run)
         .ok_or_else(|| format!("{base} and HEAD have no merge-base{}", shallow_hint()))?;
     // `--no-renames` lists a renamed file's old path too, so its deletion is seen.
-    let diff = git_stdout(dir, &["diff", "--name-only", "--no-renames", "--relative", "-z", merge_base.trim()])
+    let diff = git_stdout(dir, &["diff", "--name-only", "--no-renames", "--relative", "-z", merge_base.trim()], run)
         .ok_or_else(|| format!("git diff against {base} failed"))?;
-    let untracked = git_stdout(dir, &["ls-files", "--others", "--exclude-standard", "-z"])
+    let untracked = git_stdout(dir, &["ls-files", "--others", "--exclude-standard", "-z"], run)
         .ok_or_else(|| "git ls-files failed".to_string())?;
     let mut files: Vec<String> = diff.split('\0').chain(untracked.split('\0')).filter(|f| !f.is_empty()).map(str::to_string).collect();
     let untracked: Vec<&str> = untracked.split('\0').collect();
@@ -217,37 +241,24 @@ fn is_generated(file: &str, changed: &[String]) -> bool {
 }
 
 /// The commit `rev` names in `dir`. A `rev` starting with `-` would reach git as an option.
-fn commit_of(dir: &Path, rev: &str) -> Option<String> {
+fn commit_of(dir: &Path, rev: &str, run: Run) -> Option<String> {
     if rev.starts_with('-') {
         return None;
     }
-    git_stdout(dir, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).map(|s| s.trim().to_string())
+    git_stdout(dir, &["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")], run).map(|s| s.trim().to_string())
 }
 
 /// Stdout of `git <args>` run in `dir`, `None` on failure.
-fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        // Inside a git hook these point at the hook's repo, not at `dir`.
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
+fn git_stdout(dir: &Path, args: &[&str], run: Run) -> Option<String> {
+    let output = run(git().arg("-C").arg(dir).args(args)).ok().filter(|o| o.status.success())?;
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = git()
         .arg("-C")
         .arg(dir)
         .args(["rev-parse", "--git-common-dir"])
-        // Inside a git hook these point at the hook's repo, not at `dir`.
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
         .output()
         .ok()
         .filter(|o| o.status.success())?;
@@ -416,7 +427,7 @@ fn ci_context_from(
 /// checking if "main" or "master" branches exist locally.
 pub fn detect_default_branch() -> Option<String> {
     // Try git symbolic-ref first (requires `git remote set-head origin --auto` to have run)
-    if let Some(branch) = Command::new("git")
+    if let Some(branch) = git()
         .args(["symbolic-ref", "refs/remotes/origin/HEAD"])
         .output()
         .ok()
@@ -435,7 +446,7 @@ pub fn detect_default_branch() -> Option<String> {
 
     // Fallback: check if "main" or "master" exist as local branches
     for candidate in &["main", "master"] {
-        let result = Command::new("git")
+        let result = git()
             .args(["rev-parse", "--verify", &format!("refs/heads/{}", candidate)])
             .output();
         if result.is_ok_and(|o| o.status.success()) {

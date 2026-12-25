@@ -295,7 +295,7 @@ enum Commands {
         format: OutputFormat,
 
         /// Human-readable output to stderr instead of JSON. Equivalent to
-        /// `--format human`.
+        /// `--format human`; pass one or the other, not both.
         #[arg(long, conflicts_with = "format")]
         pretty: bool,
 
@@ -387,13 +387,16 @@ enum QueryCommand {
 
     /// Pass/fail history for a specific test
     History {
-        /// Test name pattern to search for
+        /// Part of the test's name, or of `file > name`. `%` and `_` are not wildcards
         test: String,
 
         /// Number of entries to show
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
+
+    /// How often `gaffer test --affected` would have skipped a test that failed
+    Selection,
 
     /// Search failures by error/name pattern
     Failures {
@@ -463,6 +466,7 @@ fn main() {
             // Resolve the wrapped command. With `--affected`, derive it from affected-tests,
             // working from the git toplevel; otherwise require a trailing `-- <cmd>`.
             let affected_root = affected.then(|| git::repo_root(&project_root));
+            let mut picked: Option<Vec<String>> = Some(Vec::new());
             let resolved_commands = if let Some(root) = &affected_root {
                 let start = std::env::current_dir().unwrap_or_else(|_| project_root.clone());
                 let changes = commands::affected_tests::changes(root, &start, files, base.as_deref());
@@ -492,6 +496,9 @@ fn main() {
                         eprintln!("[gaffer] --affected will run in {}: {}", c.cwd, c.run_command);
                     }
                 }
+                // The list is cut at a cap, so then nothing is known not to be picked.
+                let whole = result.selection.total == result.affected.len();
+                picked = whole.then(|| result.affected.into_iter().map(|t| t.test_file).chain(changes.files).collect());
                 result.commands
             } else {
                 if command.is_empty() {
@@ -509,7 +516,7 @@ fn main() {
                 }]
             };
 
-            match commands::test::run(&config, &resolved_commands, affected_root.as_deref(), &reports, &format, show_errors, compare.as_deref(), fail_on.as_ref(), shard) {
+            match commands::test::run(&config, &resolved_commands, affected_root.as_deref(), picked.as_deref(), &reports, &format, show_errors, compare.as_deref(), fail_on.as_ref(), shard) {
                 Ok(exit_code) => process::exit(exit_code),
                 Err(e) => {
                     eprintln!("[gaffer] Error: {:#}", e);

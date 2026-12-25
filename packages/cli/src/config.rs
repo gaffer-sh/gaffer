@@ -288,6 +288,23 @@ fn resolve_field_5(
     (None, ConfigSource::Default)
 }
 
+/// Where and why a config file did not parse. Never print the `toml` error itself: it quotes the
+/// file, which holds the token.
+fn parse_error(content: &str, e: &toml::de::Error) -> String {
+    let before = e.span().and_then(|s| content.get(..s.start)).unwrap_or_default();
+    let line = before.matches('\n').count() + 1;
+    let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+    // Only fixed text goes out, so a message that quotes the file in a new way stays hidden.
+    let why = match e.message() {
+        m if m.contains("duplicate key") => "duplicate key".to_string(),
+        m => match m.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("wrong type, expected {expected}"),
+            None => "not valid TOML".to_string(),
+        },
+    };
+    format!("line {line}, column {column}: {why}")
+}
+
 /// Load a config file from an explicit path (--config flag).
 fn load_explicit_config(path: &Path) -> Option<TomlConfig> {
     let content = match std::fs::read_to_string(path) {
@@ -305,9 +322,9 @@ fn load_explicit_config(path: &Path) -> Option<TomlConfig> {
         Ok(config) => Some(config),
         Err(e) => {
             eprintln!(
-                "[gaffer] Error: failed to parse config file {}: {}",
+                "[gaffer] Error: failed to parse config file {}, {}",
                 path.display(),
-                e
+                parse_error(&content, &e)
             );
             None
         }
@@ -335,9 +352,9 @@ fn find_local_config(start_dir: &Path) -> LocalConfigLookup {
                         Ok(config) => (Some((config, dir)), checked),
                         Err(e) => {
                             eprintln!(
-                                "[gaffer] Warning: failed to parse {}: {}",
+                                "[gaffer] Warning: failed to parse {}, {}",
                                 toml_path.display(),
-                                e
+                                parse_error(&content, &e)
                             );
                             (Some((TomlConfig::default(), dir)), checked)
                         }
@@ -384,9 +401,9 @@ fn load_global_config() -> Option<TomlConfig> {
         Ok(config) => Some(config),
         Err(e) => {
             eprintln!(
-                "[gaffer] Warning: failed to parse global config {}: {}",
+                "[gaffer] Warning: failed to parse global config {}, {}",
                 path.display(),
-                e
+                parse_error(&content, &e)
             );
             None
         }
@@ -405,17 +422,59 @@ pub fn saved_credentials(start_dir: &Path) -> (Option<String>, Option<String>) {
     (pick(|p| p.token.clone()), pick(|p| p.api_url.clone()))
 }
 
-/// Escape a string for use as a TOML basic string value.
-fn toml_escape(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+/// The config file at `path` as raw TOML, so keys gaffer does not know survive a rewrite.
+/// `None` when there is no file; an error, which never quotes the file, when it cannot be used.
+fn read_table(path: &Path) -> std::io::Result<Option<toml::Table>> {
+    let fail = |kind, why: String| std::io::Error::new(kind, format!("{} was left as it is: {why}", path.display()));
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fail(e.kind(), format!("could not read it: {e}"))),
+    };
+    toml::from_str::<TomlConfig>(&content)
+        .and_then(|_| toml::from_str(&content))
+        .map(Some)
+        .map_err(|e| fail(std::io::ErrorKind::InvalidData, format!("could not parse it, {}", parse_error(&content, &e))))
 }
 
-/// Write a project-local config file to `.gaffer/config.toml`.
+/// `(token, api_url)` in the one config file at `path`. Setup reads it before a login starts, so
+/// a file it could not save to stops the command first.
+pub fn saved_project(path: &Path) -> std::io::Result<(Option<String>, Option<String>)> {
+    let table = read_table(path)?.unwrap_or_default();
+    let field = |key: &str| Some(table.get("project")?.get(key)?.as_str()?.to_string());
+    Ok((field("token"), field("api_url")))
+}
+
+/// The global config's own `api_url`, for a login that will save its token next to it.
+pub fn saved_global_api_url() -> std::io::Result<Option<String>> {
+    global_config_path().map_or(Ok(None), |path| saved_project(&path).map(|(_, api_url)| api_url))
+}
+
+/// Set the given `[project]` keys in the config file at `path` and keep everything else in it.
+/// `report_patterns` only goes into a file that did not exist.
 /// Sets restrictive file permissions (0o600) on Unix since the file may contain a token.
+fn save(path: &Path, token: Option<&str>, api_url: Option<&str>, report_patterns: Option<&[String]>) -> std::io::Result<()> {
+    let existing = read_table(path)?;
+    let mut table = existing.clone().unwrap_or_default();
+    for (key, value) in [("token", token), ("api_url", api_url)] {
+        let Some(value) = value else { continue };
+        if let Some(project) = table.entry("project").or_insert_with(|| toml::Table::new().into()).as_table_mut() {
+            project.insert(key.to_string(), value.into());
+        }
+    }
+    if let (None, Some(patterns)) = (&existing, report_patterns) {
+        table.insert("test".to_string(), toml::Table::from_iter([("report_patterns".to_string(), patterns.to_vec().into())]).into());
+    }
+    // An unchanged file is not rewritten.
+    // shortcut: a changed file loses its comments and key order, use toml_edit if users miss them.
+    if existing.as_ref() != Some(&table) {
+        std::fs::write(path, toml::to_string_pretty(&table).map_err(std::io::Error::other)?)?;
+    }
+    set_restrictive_permissions(path);
+    Ok(())
+}
+
+/// Save to the project-local `.gaffer/config.toml`. An existing file only gets the given values.
 pub fn write_config(
     project_root: &Path,
     token: Option<&str>,
@@ -424,34 +483,11 @@ pub fn write_config(
 ) -> std::io::Result<()> {
     let gaffer_dir = project_root.join(".gaffer");
     std::fs::create_dir_all(&gaffer_dir)?;
-
-    let mut content = String::new();
-    content.push_str("[project]\n");
-    if let Some(token) = token {
-        content.push_str(&format!("token = \"{}\"\n", toml_escape(token)));
-    }
-    if let Some(url) = api_url {
-        content.push_str(&format!("api_url = \"{}\"\n", toml_escape(url)));
-    }
-    content.push('\n');
-    content.push_str("[test]\n");
-    content.push_str("report_patterns = [\n");
-    for pattern in report_patterns {
-        content.push_str(&format!("    \"{}\",\n", toml_escape(pattern)));
-    }
-    content.push_str("]\n");
-
-    let config_path = gaffer_dir.join("config.toml");
-    std::fs::write(&config_path, content)?;
-
-    set_restrictive_permissions(&config_path);
-
-    Ok(())
+    save(&gaffer_dir.join("config.toml"), token, api_url, Some(report_patterns))
 }
 
-/// Write a global config file (auth only, no report patterns).
+/// Save to the global config file (auth only, no report patterns), keeping what else is in it.
 /// Creates the global config directory if it doesn't exist.
-/// Sets restrictive file permissions (0o600) since the file contains a token.
 pub fn write_global_config(
     token: Option<&str>,
     api_url: Option<&str>,
@@ -463,22 +499,7 @@ pub fn write_global_config(
         )
     })?;
     std::fs::create_dir_all(&dir)?;
-
-    let mut content = String::new();
-    content.push_str("[project]\n");
-    if let Some(token) = token {
-        content.push_str(&format!("token = \"{}\"\n", toml_escape(token)));
-    }
-    if let Some(url) = api_url {
-        content.push_str(&format!("api_url = \"{}\"\n", toml_escape(url)));
-    }
-
-    let config_path = dir.join("config.toml");
-    std::fs::write(&config_path, content)?;
-
-    set_restrictive_permissions(&config_path);
-
-    Ok(())
+    save(&dir.join("config.toml"), token, api_url, None)
 }
 
 /// Set file permissions to 0o600 (owner read/write only) on Unix.
@@ -964,6 +985,38 @@ mod tests {
         assert!(content.contains("api_url = \"https://api\""));
         assert!(content.contains("[test]"));
         assert!(content.contains("**/*.xml"));
+    }
+
+    /// GAF-1137: connecting again replaces the token and nothing else. `gaffer login` and
+    /// `gaffer init --global` both write through `write_global_config`.
+    #[test]
+    fn a_new_token_replaces_only_the_token() {
+        let _lock = ENV_MUTEX.lock().unwrap();
+        let tmp = TempDir::new().unwrap();
+        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        std::env::set_var("XDG_CONFIG_HOME", tmp.path());
+        let body = |token: &str| {
+            format!("[project]\ntoken = \"{token}\"\napi_url = \"https://saved.example\"\nteam = \"core\"\n\n[test]\nreport_patterns = [\"mine.xml\"]\n\n[other]\nkey = 1\n")
+        };
+        let paths = [tmp.path().join(".gaffer/config.toml"), tmp.path().join("gaffer/config.toml")];
+        for path in &paths {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body("old")).unwrap();
+        }
+
+        let local = write_config(tmp.path(), Some("new"), None, &["default.xml".to_string()]);
+        let global = write_global_config(Some("new"), None);
+
+        match original_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        local.unwrap();
+        global.unwrap();
+        let expected: toml::Table = body("new").parse().unwrap();
+        for path in &paths {
+            assert_eq!(fs::read_to_string(path).unwrap().parse::<toml::Table>().unwrap(), expected, "{}", path.display());
+        }
     }
 
     /// `gaffer upload`'s saved layers: a local token wins over the global one,
