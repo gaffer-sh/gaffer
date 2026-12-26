@@ -1,32 +1,38 @@
 //! Configuration resolution with per-field merging across multiple sources.
 //!
-//! Resolution order (per field): CLI flags > env vars > local config > global config > defaults.
-//!
 //! ```text
-//! LOCAL CONFIG DISCOVERY (walk up from CWD, like git):
-//!   1. Check `<dir>/.gaffer/config.toml`
-//!   2. Check `<dir>/gaffer.toml`
-//!   3. Move to parent directory and repeat
-//!   4. Stop at filesystem root
+//! LOCAL CONFIG (walk up from the start folder, stop at the first folder that has either file):
+//!   1. `<dir>/.gaffer/config.toml`   not committed
+//!   2. `<dir>/gaffer.toml`           committed settings
 //!
-//! GLOBAL CONFIG (auth fallback):
-//!   $XDG_CONFIG_HOME/gaffer/config.toml   (if XDG_CONFIG_HOME set)
-//!   ~/.config/gaffer/config.toml           (fallback)
+//! REPOSITORY LINK (the token `gaffer login` saves, one per repository, for all its worktrees):
+//!   <git common dir>/gaffer/config.toml
+//!
+//! GLOBAL CONFIG:
+//!   $XDG_CONFIG_HOME/gaffer/config.toml, else ~/.config/gaffer/config.toml
 //!
 //! PER-FIELD MERGE:
-//!   token:    CLI > env > local > global > None
-//!   api_url:  CLI > env > local > global > None
-//!   patterns: CLI > local > defaults (global never provides patterns)
+//!   token:    CLI > env > --config > local > link > GitHub Actions OIDC
+//!   api_url:  CLI > env > --config > the file a saved token is in > default
+//!             with no saved token: CLI > env > --config > local > link > global > default
+//!   patterns: CLI > --config > local > defaults
 //! ```
 //!
-//! The directory containing the local config becomes the project root (where
-//! `.gaffer/data.db` lives). If no local config is found, CWD is the project root.
+//! A saved token goes only to the `api_url` in its own file, or to the default server: no other
+//! file may send it elsewhere, since `gaffer.toml` arrives with a branch.
+//!
+//! The global config's token is never used: it belongs to one project, and would take the runs
+//! of every folder on the machine (GAF-1059). A local config above the repository comes after
+//! the link. The directory containing the local config becomes the project root, else CWD.
 
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::oidc;
+use crate::{git, oidc};
+
+/// Why a run stays local and the command that changes that.
+pub const NOT_LINKED: &str = "this folder is not linked to a Gaffer project. Run `gaffer login` here once to link it.";
 
 /// Where a config value came from, in priority order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +40,8 @@ pub enum ConfigSource {
     CliFlag,
     EnvVar,
     ExplicitConfig,
-    LocalConfig,
+    /// A local config or the repository link: the file the value is in.
+    LocalConfig(PathBuf),
     GlobalConfig,
     /// Token only: no explicit token was configured anywhere, so it was
     /// obtained by exchanging the GitHub Actions runner's OIDC identity
@@ -49,7 +56,7 @@ impl std::fmt::Display for ConfigSource {
             ConfigSource::CliFlag => write!(f, "CLI flag"),
             ConfigSource::EnvVar => write!(f, "env var"),
             ConfigSource::ExplicitConfig => write!(f, "explicit config"),
-            ConfigSource::LocalConfig => write!(f, "local config"),
+            ConfigSource::LocalConfig(path) => write!(f, "{}", path.display()),
             ConfigSource::GlobalConfig => write!(f, "global config"),
             ConfigSource::Oidc => write!(f, "GitHub Actions OIDC"),
             ConfigSource::Default => write!(f, "default"),
@@ -63,8 +70,8 @@ pub struct ConfigSources {
     pub token: ConfigSource,
     pub api_url: ConfigSource,
     pub report_patterns: ConfigSource,
-    /// Path to the local config file, if one was found.
-    pub local_config_path: Option<PathBuf>,
+    /// The `--config` file, else the local config files and repository link that were found.
+    pub local_config_paths: Vec<PathBuf>,
     /// Path to the global config file, if one exists.
     pub global_config_path: Option<PathBuf>,
     /// All directories checked during local walk-up (for `config list`).
@@ -90,6 +97,16 @@ pub struct Config {
 struct TomlConfig {
     project: Option<TomlProject>,
     test: Option<TomlTest>,
+}
+
+impl TomlConfig {
+    fn token(&self) -> Option<String> {
+        self.project.as_ref()?.token.clone()
+    }
+
+    fn api_url(&self) -> Option<String> {
+        self.project.as_ref()?.api_url.clone()
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -146,64 +163,45 @@ pub fn global_config_path() -> Option<PathBuf> {
 }
 
 impl Config {
-    /// Resolve configuration from all sources with per-field merging.
+    /// Resolve configuration from all sources with per-field merging, in the order the module
+    /// doc gives.
     ///
-    /// Each field resolves independently through the priority chain:
-    /// CLI flags > env vars > explicit config > local walk-up > global config > defaults.
-    ///
-    /// When `explicit_config` is provided, it takes priority over local walk-up.
-    /// The `start_dir` always determines `project_root` (where `.gaffer/data.db` lives) —
-    /// neither explicit config nor local walk-up changes it.
+    /// When `explicit_config` is provided, it takes priority over local walk-up and `project_root`
+    /// is `start_dir`. `run_dir` is the folder whose repository link counts: `start_dir`, unless
+    /// `--data-dir` moved that.
     pub fn resolve(
         cli_token: Option<&str>,
         cli_api_url: Option<&str>,
         cli_reports: &[String],
         start_dir: &Path,
+        run_dir: &Path,
         explicit_config: Option<&Path>,
     ) -> Self {
-        // Load explicit config if provided
         let explicit = explicit_config.and_then(load_explicit_config);
+        let explicit_project = explicit.as_ref().and_then(|c| c.project.as_ref());
+        let saved = Saved::load(start_dir, run_dir);
 
-        // Load local + global config layers
-        let (local_result, checked_paths) = find_local_config(start_dir);
-        let global = load_global_config();
-
-        // project_root is always start_dir — explicit config and walk-up don't change it
-        let project_root = if explicit_config.is_some() {
-            // When using explicit config, project_root = start_dir (CWD or --data-dir)
-            start_dir.to_path_buf()
-        } else {
-            // When using walk-up, project_root = directory where local config was found
-            local_result
-                .as_ref()
-                .map(|(_, root)| root.clone())
-                .unwrap_or_else(|| start_dir.to_path_buf())
+        let project_root = match &saved.local_root {
+            Some(root) if explicit_config.is_none() => root.clone(),
+            _ => start_dir.to_path_buf(),
         };
 
-        let local_config = local_result.map(|(cfg, _)| cfg);
-
-        // API URL: CLI > env > explicit > local > global. Resolved before the
-        // token so a resolved custom endpoint can be used as the OIDC
-        // exchange origin below.
-        let (api_url, api_url_source) = resolve_field_5(
-            cli_api_url.map(|s| s.to_string()),
-            || std::env::var("GAFFER_API_URL").ok(),
-            || explicit.as_ref().and_then(|c| c.project.as_ref().and_then(|p| p.api_url.clone())),
-            || local_config.as_ref().and_then(|c| c.project.as_ref().and_then(|p| p.api_url.clone())),
-            || global.as_ref().and_then(|c| c.project.as_ref().and_then(|p| p.api_url.clone())),
-        );
-
-        // Token: CLI > env > explicit > local > global > GitHub Actions OIDC.
         // `gaffer upload` reaches the same OIDC fallback through its own
         // `resolve_token` (commands/upload.rs); both bottom out in
         // `oidc::try_exchange`, so `gaffer test`/`sync`/`doctor` (all of
         // which resolve their token through here) get identical behavior.
-        let (token, token_source) = resolve_field_5(
+        let (token, token_source) = resolve_field(
             cli_token.map(|s| s.to_string()),
             token_from_env,
-            || explicit.as_ref().and_then(|c| c.project.as_ref().and_then(|p| p.token.clone())),
-            || local_config.as_ref().and_then(|c| c.project.as_ref().and_then(|p| p.token.clone())),
-            || global.as_ref().and_then(|c| c.project.as_ref().and_then(|p| p.token.clone())),
+            explicit_project.and_then(|p| p.token.clone()),
+            saved.token(),
+        );
+        // Before the OIDC exchange, so a custom endpoint is used as its origin.
+        let (api_url, api_url_source) = resolve_field(
+            cli_api_url.map(|s| s.to_string()),
+            || std::env::var("GAFFER_API_URL").ok(),
+            explicit_project.and_then(|p| p.api_url.clone()),
+            saved.api_url(&token_source),
         );
         let mut oidc_error = None;
         let (token, token_source) = if token.is_none() {
@@ -227,16 +225,15 @@ impl Config {
             (cli_reports.to_vec(), ConfigSource::CliFlag)
         } else if let Some(patterns) = explicit.as_ref().and_then(|c| c.test.as_ref().and_then(|t| t.report_patterns.clone())) {
             (patterns, ConfigSource::ExplicitConfig)
-        } else if let Some(patterns) = local_config.as_ref().and_then(|c| c.test.as_ref().and_then(|t| t.report_patterns.clone())) {
-            (patterns, ConfigSource::LocalConfig)
+        } else if let Some(patterns) = saved.report_patterns() {
+            patterns
         } else {
             (DEFAULT_REPORT_PATTERNS.iter().map(|s| s.to_string()).collect(), ConfigSource::Default)
         };
 
-        let local_config_path = if explicit_config.is_some() {
-            explicit_config.map(|p| p.to_path_buf())
-        } else {
-            checked_paths.iter().find(|(_, found)| *found).map(|(p, _)| p.clone())
+        let local_config_paths = match explicit_config {
+            Some(path) => vec![path.to_path_buf()],
+            None => saved.files.iter().map(|(_, path)| path.clone()).collect(),
         };
         let global_path = global_config_path().filter(|p| p.exists());
 
@@ -250,25 +247,23 @@ impl Config {
                 token: token_source,
                 api_url: api_url_source,
                 report_patterns: patterns_source,
-                local_config_path,
+                local_config_paths,
                 global_config_path: global_path,
-                checked_paths,
+                checked_paths: saved.checked_paths,
             },
             oidc_error,
         }
     }
 }
 
-/// Resolve a single field through the 5-layer priority chain:
-/// CLI flag > env var > explicit config > local config > global config.
+/// Resolve a single field: CLI flag > env var > explicit config > saved.
 ///
 /// Returns the resolved value and which source provided it.
-fn resolve_field_5(
+fn resolve_field(
     cli_value: Option<String>,
     env_fn: impl FnOnce() -> Option<String>,
-    explicit_fn: impl FnOnce() -> Option<String>,
-    local_fn: impl FnOnce() -> Option<String>,
-    global_fn: impl FnOnce() -> Option<String>,
+    explicit: Option<String>,
+    saved: Option<(String, ConfigSource)>,
 ) -> (Option<String>, ConfigSource) {
     if let Some(v) = cli_value {
         return (Some(v), ConfigSource::CliFlag);
@@ -276,14 +271,11 @@ fn resolve_field_5(
     if let Some(v) = env_fn() {
         return (Some(v), ConfigSource::EnvVar);
     }
-    if let Some(v) = explicit_fn() {
+    if let Some(v) = explicit {
         return (Some(v), ConfigSource::ExplicitConfig);
     }
-    if let Some(v) = local_fn() {
-        return (Some(v), ConfigSource::LocalConfig);
-    }
-    if let Some(v) = global_fn() {
-        return (Some(v), ConfigSource::GlobalConfig);
+    if let Some((v, source)) = saved {
+        return (Some(v), source);
     }
     (None, ConfigSource::Default)
 }
@@ -331,95 +323,190 @@ fn load_explicit_config(path: &Path) -> Option<TomlConfig> {
     }
 }
 
-/// Walk up from `start_dir` looking for `.gaffer/config.toml` or `gaffer.toml`.
-///
-/// `(found config and its project root, every path probed and whether it existed)`.
-/// The probe list feeds `gaffer config` / `gaffer doctor`, which show the search path.
-type LocalConfigLookup = (Option<(TomlConfig, PathBuf)>, Vec<(PathBuf, bool)>);
+/// The local config files of one folder, `.gaffer/config.toml` first, and that folder.
+type LocalConfig = (Vec<(TomlConfig, PathBuf)>, PathBuf);
 
-/// Returns the parsed config + project root if found, plus all paths checked.
-fn find_local_config(start_dir: &Path) -> LocalConfigLookup {
+/// Walk up from `start_dir` to the first folder with a `.gaffer/config.toml` or `gaffer.toml`.
+/// Returns its files, and every path probed with whether it existed: `gaffer config` shows those.
+fn find_local_config(start_dir: &Path) -> (Option<LocalConfig>, Vec<(PathBuf, bool)>) {
     let mut dir = start_dir.to_path_buf();
     let mut checked = Vec::new();
 
     loop {
-        for filename in &[".gaffer/config.toml", "gaffer.toml"] {
-            let toml_path = dir.join(filename);
-            match std::fs::read_to_string(&toml_path) {
-                Ok(content) => {
-                    checked.push((toml_path.clone(), true));
-                    return match toml::from_str(&content) {
-                        Ok(config) => (Some((config, dir)), checked),
-                        Err(e) => {
-                            eprintln!(
-                                "[gaffer] Warning: failed to parse {}, {}",
-                                toml_path.display(),
-                                parse_error(&content, &e)
-                            );
-                            (Some((TomlConfig::default(), dir)), checked)
-                        }
-                    };
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    checked.push((toml_path, false));
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[gaffer] Warning: could not read {}: {}",
-                        toml_path.display(),
-                        e
-                    );
-                    checked.push((toml_path, false));
-                }
+        let mut files = Vec::new();
+        for filename in [".gaffer/config.toml", "gaffer.toml"] {
+            let path = dir.join(filename);
+            let config = load_config(&path, "");
+            checked.push((path.clone(), config.is_some()));
+            let Some(config) = config else { continue };
+            if filename == "gaffer.toml" && config.token().is_some() {
+                eprintln!(
+                    "[gaffer] Warning: {} holds a token and may be committed. Run `gaffer login` to save one outside it, then delete the token from this file.",
+                    path.display()
+                );
             }
+            files.push((config, path));
         }
-
+        if !files.is_empty() {
+            return (Some((files, dir)), checked);
+        }
         if !dir.pop() {
-            break;
+            return (None, checked);
         }
     }
-
-    (None, checked)
 }
 
-/// Load the global config file if it exists.
-fn load_global_config() -> Option<TomlConfig> {
-    let path = global_config_path()?;
-    let content = match std::fs::read_to_string(&path) {
+/// The config at `path`: `None` when there is no file or it cannot be read, empty when it does
+/// not parse. Both print a warning, which calls the file `<kind>config`.
+fn load_config(path: &Path, kind: &str) -> Option<TomlConfig> {
+    let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
-            eprintln!(
-                "[gaffer] Warning: could not read global config {}: {}",
-                path.display(),
-                e
-            );
+            eprintln!("[gaffer] Warning: could not read {kind}config {}: {e}", path.display());
             return None;
         }
     };
-    match toml::from_str(&content) {
-        Ok(config) => Some(config),
-        Err(e) => {
-            eprintln!(
-                "[gaffer] Warning: failed to parse global config {}, {}",
-                path.display(),
-                parse_error(&content, &e)
-            );
-            None
+    Some(toml::from_str(&content).unwrap_or_else(|e| {
+        eprintln!("[gaffer] Warning: failed to parse {kind}config {}, {}", path.display(), parse_error(&content, &e));
+        TomlConfig::default()
+    }))
+}
+
+fn load_global_config() -> Option<TomlConfig> {
+    load_config(&global_config_path()?, "global ")
+}
+
+/// What is saved for one project: its local config files, its repository link and the global `api_url`.
+struct Saved {
+    /// In the order they win.
+    files: Vec<(TomlConfig, PathBuf)>,
+    /// The folder the local config files are in.
+    local_root: Option<PathBuf>,
+    global_api_url: Option<String>,
+    checked_paths: Vec<(PathBuf, bool)>,
+}
+
+impl Saved {
+    fn load(start_dir: &Path, run_dir: &Path) -> Self {
+        let (local, checked_paths) = find_local_config(start_dir);
+        let (mut files, local_root) = local.map_or((Vec::new(), None), |(files, root)| (files, Some(root)));
+        if let Some(path) = git::link_path(run_dir) {
+            if let Some(link) = load_config(&path, "") {
+                // The nearest wins, and a config above the repository is further than its link.
+                let above = local_root.as_ref().is_some_and(|root| canonical(run_dir).starts_with(canonical(root)) && !in_repo(root, run_dir));
+                files.insert(if above { 0 } else { files.len() }, (link, path));
+            }
         }
+        Saved { files, local_root, global_api_url: load_global_config().and_then(|c| c.api_url()), checked_paths }
+    }
+
+    fn first<T>(&self, field: impl Fn(&TomlConfig) -> Option<T>) -> Option<(T, ConfigSource)> {
+        self.files.iter().find_map(|(config, path)| Some((field(config)?, ConfigSource::LocalConfig(path.clone()))))
+    }
+
+    fn token(&self) -> Option<(String, ConfigSource)> {
+        self.first(TomlConfig::token)
+    }
+
+    /// The saved server for a token from `token`. One from a file goes only to the server in that
+    /// file, else to the default one, so no other file can send it elsewhere.
+    fn api_url(&self, token: &ConfigSource) -> Option<(String, ConfigSource)> {
+        match token {
+            ConfigSource::ExplicitConfig => None,
+            ConfigSource::LocalConfig(file) => {
+                let (config, _) = self.files.iter().find(|(_, path)| path == file)?;
+                Some((config.api_url()?, token.clone()))
+            }
+            _ => self.first(TomlConfig::api_url).or_else(|| Some((self.global_api_url.clone()?, ConfigSource::GlobalConfig))),
+        }
+    }
+
+    fn report_patterns(&self) -> Option<(Vec<String>, ConfigSource)> {
+        self.first(|c| c.test.as_ref()?.report_patterns.clone())
     }
 }
 
-/// `(token, api_url)` saved by `gaffer init` (local config) or `gaffer login`
-/// (global config), local first, as in `Config::resolve`. `gaffer upload`
-/// resolves its flags, env and OIDC itself and only needs these layers.
-pub fn saved_credentials(start_dir: &Path) -> (Option<String>, Option<String>) {
-    let local = find_local_config(start_dir).0.and_then(|(c, _)| c.project);
-    let global = load_global_config().and_then(|c| c.project);
-    let pick = |field: fn(&TomlProject) -> Option<String>| {
-        local.as_ref().and_then(field).or_else(|| global.as_ref().and_then(field))
+fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether `dir` is the top of its git checkout. Outside git every folder is its own top.
+pub fn is_repo_root(dir: &Path) -> bool {
+    canonical(&git::repo_root(dir)) == canonical(dir)
+}
+
+/// Whether `dir` is in the git checkout that holds `run_dir`.
+fn in_repo(dir: &Path, run_dir: &Path) -> bool {
+    canonical(dir).starts_with(canonical(git::checkout_top(run_dir)))
+}
+
+/// `(token, api_url)` saved for the project at `start_dir`, as in `Config::resolve`. `gaffer upload`
+/// resolves its flags, env and OIDC itself and only needs these layers. With `token_given` the
+/// caller has a token already, and the `api_url` is the one for that.
+pub fn saved_credentials(start_dir: &Path, token_given: bool) -> (Option<String>, Option<String>) {
+    let saved = Saved::load(start_dir, start_dir);
+    let (token, source) = saved.token().filter(|_| !token_given).unzip();
+    let api_url = saved.api_url(&source.unwrap_or(ConfigSource::Default));
+    (token, api_url.map(|(url, _)| url))
+}
+
+/// Save a new token and the server it came from, always both, so the token goes to no other server.
+/// `path` is `Link::path` for `dir`. One in the config at the top of the repository goes in the
+/// repository link as well, for the other worktrees.
+pub fn save_token(path: &Path, dir: &Path, token: &str, api_url: &str) -> std::io::Result<()> {
+    save(path, Some(token), Some(api_url), None)?;
+    match (local_folder(path), git::link_path(dir)) {
+        (Some(folder), Some(link)) if is_repo_root(folder) => save(&link, Some(token), Some(api_url), None),
+        _ => Ok(()),
+    }
+}
+
+/// Where a login saves the token for the project at `dir`, and what is saved for it now.
+pub struct Link {
+    pub path: PathBuf,
+    /// The server for a new login, which is not always the one the current token goes to.
+    pub api_url: Option<String>,
+    pub linked: bool,
+}
+
+/// The token goes where it takes effect: next to one already in this repository's local config,
+/// else in the repository link; outside git, in `dir`. A global config that cannot be used
+/// only warns here: check `saved_global_api_url` before a login, so it starts on the right server.
+pub fn link(dir: &Path) -> Link {
+    let saved = Saved::load(dir, dir);
+    let token = saved.token();
+    let local = |root: &Path| root.join(".gaffer").join("config.toml");
+    let path = match (git::link_path(dir), &saved.local_root, &token) {
+        (None, ..) => local(dir),
+        (Some(link), Some(root), Some((_, ConfigSource::LocalConfig(file)))) if *file != link && in_repo(root, dir) => local(root),
+        (Some(link), ..) => link,
     };
-    (pick(|p| p.token.clone()), pick(|p| p.api_url.clone()))
+    let api_url = token.as_ref().and_then(|(_, source)| saved.api_url(source)).or_else(|| saved.api_url(&ConfigSource::Default));
+    Link { path, api_url: api_url.map(|(url, _)| url), linked: token.is_some() }
+}
+
+/// The folder that the `.gaffer/config.toml` at `path` covers; `None` for a repository link.
+pub fn local_folder(path: &Path) -> Option<&Path> {
+    path.parent().filter(|dir| dir.ends_with(".gaffer"))?.parent()
+}
+
+/// Refuses a login in `dir`, to be saved at `path`, that would link the home folder: every folder
+/// below it would then upload to one project.
+pub fn check_link(path: &Path, dir: &Path) -> std::io::Result<()> {
+    let folder = canonical(&local_folder(path).map_or_else(|| git::repo_root(dir), Path::to_path_buf));
+    match std::env::var_os("HOME").map(|home| canonical(Path::new(&home))) {
+        Some(home) if home.starts_with(&folder) && folder != canonical(dir) => Err(std::io::Error::other(format!(
+            "{} is not a project folder, and git counts {} as part of it. In your project's folder, run `git init` and log in again, or run `gaffer init` to link only that folder.",
+            folder.display(),
+            dir.display()
+        ))),
+        Some(home) if home.starts_with(&folder) => Err(std::io::Error::other(format!(
+            "{} is not a project folder. A login links one project: run it in that project's folder.",
+            folder.display()
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// The config file at `path` as raw TOML, so keys gaffer does not know survive a rewrite.
@@ -452,8 +539,8 @@ pub fn saved_global_api_url() -> std::io::Result<Option<String>> {
 
 /// Set the given `[project]` keys in the config file at `path` and keep everything else in it.
 /// `report_patterns` only goes into a file that did not exist.
-/// Sets restrictive file permissions (0o600) on Unix since the file may contain a token.
-fn save(path: &Path, token: Option<&str>, api_url: Option<&str>, report_patterns: Option<&[String]>) -> std::io::Result<()> {
+/// A file with a token gets restrictive permissions (0o600) on Unix.
+pub fn save(path: &Path, token: Option<&str>, api_url: Option<&str>, report_patterns: Option<&[String]>) -> std::io::Result<()> {
     let existing = read_table(path)?;
     let mut table = existing.clone().unwrap_or_default();
     for (key, value) in [("token", token), ("api_url", api_url)] {
@@ -468,38 +555,15 @@ fn save(path: &Path, token: Option<&str>, api_url: Option<&str>, report_patterns
     // An unchanged file is not rewritten.
     // shortcut: a changed file loses its comments and key order, use toml_edit if users miss them.
     if existing.as_ref() != Some(&table) {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         std::fs::write(path, toml::to_string_pretty(&table).map_err(std::io::Error::other)?)?;
     }
-    set_restrictive_permissions(path);
+    if table.get("project").is_some_and(|p| p.get("token").is_some()) {
+        set_restrictive_permissions(path);
+    }
     Ok(())
-}
-
-/// Save to the project-local `.gaffer/config.toml`. An existing file only gets the given values.
-pub fn write_config(
-    project_root: &Path,
-    token: Option<&str>,
-    api_url: Option<&str>,
-    report_patterns: &[String],
-) -> std::io::Result<()> {
-    let gaffer_dir = project_root.join(".gaffer");
-    std::fs::create_dir_all(&gaffer_dir)?;
-    save(&gaffer_dir.join("config.toml"), token, api_url, Some(report_patterns))
-}
-
-/// Save to the global config file (auth only, no report patterns), keeping what else is in it.
-/// Creates the global config directory if it doesn't exist.
-pub fn write_global_config(
-    token: Option<&str>,
-    api_url: Option<&str>,
-) -> std::io::Result<()> {
-    let dir = global_config_dir().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "Cannot determine home directory. Set $HOME or $XDG_CONFIG_HOME.",
-        )
-    })?;
-    std::fs::create_dir_all(&dir)?;
-    save(&dir.join("config.toml"), token, api_url, None)
 }
 
 /// Set file permissions to 0o600 (owner read/write only) on Unix.
@@ -599,8 +663,8 @@ mod tests {
 
         let (result, checked) = find_local_config(tmp.path());
         assert!(result.is_some());
-        let (config, root) = result.unwrap();
-        assert_eq!(config.project.unwrap().token.unwrap(), "test_token");
+        let (files, root) = result.unwrap();
+        assert_eq!(files[0].0.token().unwrap(), "test_token");
         assert_eq!(root, tmp.path());
         assert!(checked.iter().any(|(_, found)| *found));
     }
@@ -616,8 +680,7 @@ mod tests {
 
         let (result, _) = find_local_config(tmp.path());
         assert!(result.is_some());
-        let (config, _) = result.unwrap();
-        assert_eq!(config.project.unwrap().token.unwrap(), "flat_token");
+        assert_eq!(result.unwrap().0[0].0.token().unwrap(), "flat_token");
     }
 
     #[test]
@@ -637,8 +700,8 @@ mod tests {
 
         let (result, _) = find_local_config(&child);
         assert!(result.is_some());
-        let (config, root) = result.unwrap();
-        assert_eq!(config.project.unwrap().token.unwrap(), "parent_token");
+        let (files, root) = result.unwrap();
+        assert_eq!(files[0].0.token().unwrap(), "parent_token");
         assert_eq!(root, tmp.path());
     }
 
@@ -650,27 +713,6 @@ mod tests {
         // Should have checked at least the tmp dir
         assert!(!checked.is_empty());
         assert!(checked.iter().all(|(_, found)| !found));
-    }
-
-    #[test]
-    fn find_local_config_prefers_gaffer_dir_over_flat_file() {
-        let tmp = TempDir::new().unwrap();
-        let gaffer_dir = tmp.path().join(".gaffer");
-        fs::create_dir_all(&gaffer_dir).unwrap();
-        fs::write(
-            gaffer_dir.join("config.toml"),
-            "[project]\ntoken = \"dir_token\"\n",
-        )
-        .unwrap();
-        fs::write(
-            tmp.path().join("gaffer.toml"),
-            "[project]\ntoken = \"flat_token\"\n",
-        )
-        .unwrap();
-
-        let (result, _) = find_local_config(tmp.path());
-        let (config, _) = result.unwrap();
-        assert_eq!(config.project.unwrap().token.unwrap(), "dir_token");
     }
 
     // --- Config::resolve per-field merging tests ---
@@ -691,88 +733,11 @@ mod tests {
             None,
             &[],
             tmp.path(),
+            tmp.path(),
             None,
         );
         assert_eq!(config.token.as_deref(), Some("cli_token"));
         assert_eq!(config.sources.token, ConfigSource::CliFlag);
-    }
-
-    #[test]
-    fn resolve_local_config_provides_patterns_global_provides_token() {
-        let _lock = ENV_MUTEX.lock().unwrap();
-        let tmp = TempDir::new().unwrap();
-        // Local config with patterns but no token
-        let gaffer_dir = tmp.path().join(".gaffer");
-        fs::create_dir_all(&gaffer_dir).unwrap();
-        fs::write(
-            gaffer_dir.join("config.toml"),
-            "[test]\nreport_patterns = [\"custom/**/*.xml\"]\n",
-        )
-        .unwrap();
-
-        // Global config with token
-        let global_dir = TempDir::new().unwrap();
-        let global_gaffer = global_dir.path().join("gaffer");
-        fs::create_dir_all(&global_gaffer).unwrap();
-        fs::write(
-            global_gaffer.join("config.toml"),
-            "[project]\ntoken = \"global_token\"\n",
-        )
-        .unwrap();
-
-        // Point XDG to our temp global dir
-        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("XDG_CONFIG_HOME", global_dir.path());
-
-        let config = Config::resolve(None, None, &[], tmp.path(), None);
-
-        // Restore env
-        match original_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-
-        // Token from global, patterns from local
-        assert_eq!(config.token.as_deref(), Some("global_token"));
-        assert_eq!(config.sources.token, ConfigSource::GlobalConfig);
-        assert_eq!(config.report_patterns, vec!["custom/**/*.xml"]);
-        assert_eq!(config.sources.report_patterns, ConfigSource::LocalConfig);
-    }
-
-    #[test]
-    fn resolve_local_token_wins_over_global() {
-        let _lock = ENV_MUTEX.lock().unwrap();
-        let tmp = TempDir::new().unwrap();
-        let gaffer_dir = tmp.path().join(".gaffer");
-        fs::create_dir_all(&gaffer_dir).unwrap();
-        fs::write(
-            gaffer_dir.join("config.toml"),
-            "[project]\ntoken = \"local_token\"\n",
-        )
-        .unwrap();
-
-        // Global config with different token
-        let global_dir = TempDir::new().unwrap();
-        let global_gaffer = global_dir.path().join("gaffer");
-        fs::create_dir_all(&global_gaffer).unwrap();
-        fs::write(
-            global_gaffer.join("config.toml"),
-            "[project]\ntoken = \"global_token\"\n",
-        )
-        .unwrap();
-
-        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("XDG_CONFIG_HOME", global_dir.path());
-
-        let config = Config::resolve(None, None, &[], tmp.path(), None);
-
-        match original_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-
-        assert_eq!(config.token.as_deref(), Some("local_token"));
-        assert_eq!(config.sources.token, ConfigSource::LocalConfig);
     }
 
     #[test]
@@ -793,7 +758,7 @@ mod tests {
         let empty_dir = TempDir::new().unwrap();
         std::env::set_var("XDG_CONFIG_HOME", empty_dir.path());
 
-        let config = Config::resolve(None, None, &[], tmp.path(), None);
+        let config = Config::resolve(None, None, &[], tmp.path(), tmp.path(), None);
 
         match original_xdg {
             Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
@@ -827,7 +792,7 @@ mod tests {
         let child = tmp.path().join("deep").join("nested");
         fs::create_dir_all(&child).unwrap();
 
-        let config = Config::resolve(None, None, &[], &child, None);
+        let config = Config::resolve(None, None, &[], &child, &child, None);
         assert_eq!(config.project_root, tmp.path());
     }
 
@@ -848,7 +813,7 @@ mod tests {
         std::env::set_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-bearer");
 
         let tmp = TempDir::new().unwrap();
-        let config = Config::resolve(None, Some(&base), &[], tmp.path(), None);
+        let config = Config::resolve(None, Some(&base), &[], tmp.path(), tmp.path(), None);
 
         std::env::remove_var("ACTIONS_ID_TOKEN_REQUEST_URL");
         std::env::remove_var("ACTIONS_ID_TOKEN_REQUEST_TOKEN");
@@ -869,7 +834,7 @@ mod tests {
         let empty_dir = TempDir::new().unwrap();
         std::env::set_var("XDG_CONFIG_HOME", empty_dir.path());
 
-        let config = Config::resolve(None, None, &[], tmp.path(), None);
+        let config = Config::resolve(None, None, &[], tmp.path(), tmp.path(), None);
 
         match original_xdg {
             Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
@@ -879,82 +844,80 @@ mod tests {
         assert_eq!(config.project_root, tmp.path());
     }
 
-    // --- write_global_config tests ---
+    // --- save tests ---
 
+    /// GAF-1137: connecting again replaces the token and nothing else.
     #[test]
-    fn write_global_config_creates_dir_and_file() {
-        let _lock = ENV_MUTEX.lock().unwrap();
+    fn a_new_token_replaces_only_the_token() {
         let tmp = TempDir::new().unwrap();
-        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("XDG_CONFIG_HOME", tmp.path());
+        let path = tmp.path().join("new/config.toml");
+        let body = |token: &str| {
+            format!("[project]\ntoken = \"{token}\"\napi_url = \"https://saved.example\"\nteam = \"core\"\n\n[test]\nreport_patterns = [\"mine.xml\"]\n\n[other]\nkey = 1\n")
+        };
+        save(&path, Some("first"), Some("https://api"), None).unwrap();
+        assert_eq!(saved_project(&path).unwrap(), (Some("first".to_string()), Some("https://api".to_string())));
+        fs::write(&path, body("old")).unwrap();
 
-        let result = write_global_config(Some("test_token"), Some("https://test.gaffer.sh"));
+        save(&path, Some("new"), None, Some(&["default.xml".to_string()])).unwrap();
 
-        match original_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-
-        assert!(result.is_ok());
-        let config_path = tmp.path().join("gaffer").join("config.toml");
-        assert!(config_path.exists());
-
-        let content = fs::read_to_string(&config_path).unwrap();
-        assert!(content.contains("token = \"test_token\""));
-        assert!(content.contains("api_url = \"https://test.gaffer.sh\""));
-        // Should NOT contain [test] section
-        assert!(!content.contains("[test]"));
-        assert!(!content.contains("report_patterns"));
-    }
-
-    #[test]
-    fn write_global_config_overwrites_existing() {
-        let _lock = ENV_MUTEX.lock().unwrap();
-        let tmp = TempDir::new().unwrap();
-        let gaffer_dir = tmp.path().join("gaffer");
-        fs::create_dir_all(&gaffer_dir).unwrap();
-        let config_path = gaffer_dir.join("config.toml");
-
-        // Write first config
-        fs::write(&config_path, "[project]\ntoken = \"old_token\"\n").unwrap();
-        assert!(fs::read_to_string(&config_path).unwrap().contains("old_token"));
-
-        // Now use the global write function
-        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("XDG_CONFIG_HOME", tmp.path());
-
-        write_global_config(Some("new_token"), None).unwrap();
-
-        match original_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-
-        let content = fs::read_to_string(&config_path).unwrap();
-        assert!(content.contains("new_token"));
-        assert!(!content.contains("old_token"));
+        let expected: toml::Table = body("new").parse().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap().parse::<toml::Table>().unwrap(), expected);
     }
 
     #[cfg(unix)]
     #[test]
-    fn write_global_config_sets_restrictive_permissions() {
-        let _lock = ENV_MUTEX.lock().unwrap();
+    fn only_a_file_with_a_token_gets_restrictive_permissions() {
         use std::os::unix::fs::PermissionsExt;
-
         let tmp = TempDir::new().unwrap();
-        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("XDG_CONFIG_HOME", tmp.path());
+        let mode = |name: &str, token: Option<&str>| {
+            let path = tmp.path().join(name);
+            fs::write(&path, "").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            save(&path, token, Some("https://api"), None).unwrap();
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!((mode("secret.toml", Some("secret")), mode("gaffer.toml", None)), (0o600, 0o644));
+    }
 
-        write_global_config(Some("secret"), None).unwrap();
+    // --- Saved tests ---
 
-        match original_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
+    /// Files as `Saved::load` orders them, from `(name, body)`.
+    fn saved(files: &[(&str, &str)]) -> Saved {
+        let files = files.iter().map(|(name, body)| (toml::from_str(body).unwrap(), PathBuf::from(name))).collect();
+        Saved { files, local_root: None, global_api_url: Some("https://global".to_string()), checked_paths: Vec::new() }
+    }
+
+    #[test]
+    fn two_local_files_are_merged_per_field() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join(".gaffer")).unwrap();
+        fs::write(tmp.path().join(".gaffer/config.toml"), "[project]\ntoken = \"dir\"\n").unwrap();
+        fs::write(tmp.path().join("gaffer.toml"), "[project]\ntoken = \"flat\"\n[test]\nreport_patterns = [\"mine.xml\"]\n").unwrap();
+
+        let saved = Saved::load(tmp.path(), tmp.path());
+
+        assert_eq!(saved.token(), Some(("dir".to_string(), ConfigSource::LocalConfig(tmp.path().join(".gaffer/config.toml")))));
+        assert_eq!(saved.report_patterns(), Some((vec!["mine.xml".to_string()], ConfigSource::LocalConfig(tmp.path().join("gaffer.toml")))));
+    }
+
+    #[test]
+    fn a_saved_token_goes_only_to_the_api_url_in_its_own_file() {
+        let settings = ("gaffer.toml", "[project]\napi_url = \"https://settings\"\n");
+        let link = ("link", "[project]\ntoken = \"b\"\napi_url = \"https://link\"\n");
+        let token_only = ("package", "[project]\ntoken = \"a\"\n");
+        for (files, expected) in [
+            (vec![settings, link], Some("https://link")),
+            (vec![token_only, settings, link], None),
+            (vec![settings, token_only], None),
+            (vec![settings], Some("https://settings")),
+            (vec![], Some("https://global")),
+        ] {
+            let saved = saved(&files);
+            let source = saved.token().map_or(ConfigSource::Default, |(_, source)| source);
+            assert_eq!(saved.api_url(&source).map(|(url, _)| url).as_deref(), expected, "{files:?}");
         }
-
-        let metadata = fs::metadata(tmp.path().join("gaffer/config.toml")).unwrap();
-        let mode = metadata.permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        let explicit = saved(&[settings, link]).api_url(&ConfigSource::ExplicitConfig);
+        assert_eq!(explicit, None, "a token in the --config file");
     }
 
     // --- mask_token tests ---
@@ -970,118 +933,6 @@ mod tests {
         // Tokens under 12 chars are fully masked to avoid leaking overlapping chars
         assert_eq!(mask_token("abcdefg"), "****");
         assert_eq!(mask_token("abcdefghijk"), "****");
-    }
-
-    // --- write_config tests (existing function) ---
-
-    #[test]
-    fn write_config_creates_gaffer_dir_and_file() {
-        let tmp = TempDir::new().unwrap();
-        let patterns = vec!["**/*.xml".to_string()];
-        write_config(tmp.path(), Some("tok"), Some("https://api"), &patterns).unwrap();
-
-        let content = fs::read_to_string(tmp.path().join(".gaffer/config.toml")).unwrap();
-        assert!(content.contains("token = \"tok\""));
-        assert!(content.contains("api_url = \"https://api\""));
-        assert!(content.contains("[test]"));
-        assert!(content.contains("**/*.xml"));
-    }
-
-    /// GAF-1137: connecting again replaces the token and nothing else. `gaffer login` and
-    /// `gaffer init --global` both write through `write_global_config`.
-    #[test]
-    fn a_new_token_replaces_only_the_token() {
-        let _lock = ENV_MUTEX.lock().unwrap();
-        let tmp = TempDir::new().unwrap();
-        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("XDG_CONFIG_HOME", tmp.path());
-        let body = |token: &str| {
-            format!("[project]\ntoken = \"{token}\"\napi_url = \"https://saved.example\"\nteam = \"core\"\n\n[test]\nreport_patterns = [\"mine.xml\"]\n\n[other]\nkey = 1\n")
-        };
-        let paths = [tmp.path().join(".gaffer/config.toml"), tmp.path().join("gaffer/config.toml")];
-        for path in &paths {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, body("old")).unwrap();
-        }
-
-        let local = write_config(tmp.path(), Some("new"), None, &["default.xml".to_string()]);
-        let global = write_global_config(Some("new"), None);
-
-        match original_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        local.unwrap();
-        global.unwrap();
-        let expected: toml::Table = body("new").parse().unwrap();
-        for path in &paths {
-            assert_eq!(fs::read_to_string(path).unwrap().parse::<toml::Table>().unwrap(), expected, "{}", path.display());
-        }
-    }
-
-    /// `gaffer upload`'s saved layers: a local token wins over the global one,
-    /// and the global one fills in when the local config has no token.
-    #[test]
-    fn saved_credentials_prefers_local_then_global() {
-        let _lock = ENV_MUTEX.lock().unwrap();
-        for var in TOKEN_ENV_VARS {
-            std::env::remove_var(var);
-        }
-        let global = TempDir::new().unwrap();
-        let with_token = TempDir::new().unwrap();
-        let without_token = TempDir::new().unwrap();
-        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("XDG_CONFIG_HOME", global.path());
-        write_global_config(Some("global_token"), Some("https://global.example")).unwrap();
-        for (dir, body) in [
-            (&with_token, "[project]\ntoken = \"local_token\"\n"),
-            (&without_token, "[test]\nreport_patterns = [\"**/*.xml\"]\n"),
-        ] {
-            fs::create_dir_all(dir.path().join(".gaffer")).unwrap();
-            fs::write(dir.path().join(".gaffer/config.toml"), body).unwrap();
-        }
-
-        let local = saved_credentials(with_token.path());
-        let fallback = saved_credentials(without_token.path());
-
-        match original_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        assert_eq!(local, (Some("local_token".to_string()), Some("https://global.example".to_string())));
-        assert_eq!(fallback, (Some("global_token".to_string()), Some("https://global.example".to_string())));
-    }
-
-    /// `gaffer test` after `gaffer login`: the saved token resolves with no env
-    /// var set, and an env token still wins over it.
-    #[test]
-    fn resolve_uses_the_login_token_and_env_still_wins() {
-        let _lock = ENV_MUTEX.lock().unwrap();
-        let global = TempDir::new().unwrap();
-        let project = TempDir::new().unwrap();
-        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("XDG_CONFIG_HOME", global.path());
-        let clear = || {
-            for var in TOKEN_ENV_VARS.into_iter().chain(["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"]) {
-                std::env::remove_var(var);
-            }
-        };
-        clear();
-
-        write_global_config(Some("gfr_saved"), None).unwrap();
-        let saved = Config::resolve(None, None, &[], project.path(), None);
-        std::env::set_var("GAFFER_TOKEN", "env-token");
-        let env = Config::resolve(None, None, &[], project.path(), None);
-
-        clear();
-        match original_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        assert_eq!(saved.token.as_deref(), Some("gfr_saved"));
-        assert_eq!(saved.sources.token, ConfigSource::GlobalConfig);
-        assert_eq!(env.token.as_deref(), Some("env-token"));
-        assert_eq!(env.sources.token, ConfigSource::EnvVar);
     }
 
     #[test]
@@ -1101,7 +952,7 @@ mod tests {
         let mut resolved = Vec::new();
         for var in TOKEN_ENV_VARS.iter().rev() {
             std::env::set_var(var, format!("tok-{var}"));
-            resolved.push((*var, Config::resolve(None, None, &[], tmp.path(), None)));
+            resolved.push((*var, Config::resolve(None, None, &[], tmp.path(), tmp.path(), None)));
         }
         clear();
         match original_xdg {

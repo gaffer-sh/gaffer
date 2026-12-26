@@ -65,7 +65,7 @@ fn list(config: &Config) -> Result<()> {
     println!();
     println!("  {}", "Config files:".bold());
 
-    if let Some(ref path) = config.sources.local_config_path {
+    for path in &config.sources.local_config_paths {
         println!("    {} {}  (local)", "✓".green(), path.display());
     }
 
@@ -99,7 +99,7 @@ fn source_label(source: &ConfigSource) -> String {
         ConfigSource::CliFlag => "from --flag".to_string(),
         ConfigSource::EnvVar => "from env var".to_string(),
         ConfigSource::ExplicitConfig => "from --config".to_string(),
-        ConfigSource::LocalConfig => "from local config".to_string(),
+        ConfigSource::LocalConfig(path) => format!("from {}", path.display()),
         ConfigSource::GlobalConfig => "from global config".to_string(),
         ConfigSource::Oidc => "from GitHub Actions OIDC".to_string(),
         ConfigSource::Default => "default".to_string(),

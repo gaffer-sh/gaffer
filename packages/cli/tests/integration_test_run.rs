@@ -831,7 +831,14 @@ fn a_go_test_run_with_no_report_points_to_gotestsum() {
 #[test]
 fn the_no_report_hint_names_the_config_file_init_writes() {
     let (_, stderr) = run_in_project("true", &[]);
-    assert!(stderr.contains(".gaffer/config.toml") && !stderr.contains("in gaffer.toml"), "stderr: {stderr}");
+    assert!(stderr.contains("under [test] in gaffer.toml,"), "stderr: {stderr}");
+    // Patterns in the file an older init wrote win, so the hint names that one.
+    let old = |root: &std::path::Path| {
+        std::fs::create_dir_all(root.join(".gaffer")).unwrap();
+        std::fs::write(root.join(".gaffer/config.toml"), "[test]\nreport_patterns = [\"mine.xml\"]\n").unwrap();
+    };
+    let (_, stderr) = run_in_seeded_project(old, "true", &[]);
+    assert!(stderr.contains(".gaffer/config.toml,"), "stderr: {stderr}");
 }
 
 /// GAF-727: a runner that exits non-zero with an all-pass report is not read as healthy.
@@ -1005,6 +1012,11 @@ fn assert_signal_interrupts_the_run(signal: &str, expected_code: i32) {
 
 /// `git` in `dir` with the hook's `GIT_*` variables removed, so it never touches the real repo.
 fn git_in(dir: &std::path::Path, args: &[&str]) {
+    git_out(dir, args);
+}
+
+/// `git_in`, returning what git printed.
+fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
     let mut cmd = Command::new("git");
     for (key, _) in std::env::vars().filter(|(key, _)| key.starts_with("GIT_")) {
         cmd.env_remove(key);
@@ -1019,6 +1031,7 @@ fn git_in(dir: &std::path::Path, args: &[&str]) {
         .output()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// `gaffer <args>` in `dir`: no token, no global config, no hook `GIT_*` variables, no CI branch or commit.
@@ -1739,7 +1752,7 @@ fn a_second_init_keeps_the_token_patterns_and_unknown_keys() {
         assert!(out.status.success(), "{out:?}");
         String::from_utf8_lossy(&out.stdout).to_string()
     };
-    assert!(init(&["init"]).contains("Created:"));
+    std::fs::create_dir(dir.path().join(".gaffer")).unwrap();
     std::fs::write(&config, HAND_EDITED_CONFIG).unwrap();
 
     let stdout = init(&["init"]);
@@ -1752,24 +1765,30 @@ fn a_second_init_keeps_the_token_patterns_and_unknown_keys() {
     assert_eq!(std::fs::read_to_string(&config).unwrap(), no_project);
     std::fs::write(&config, HAND_EDITED_CONFIG).unwrap();
 
+    // The token stays with its server, so a new one needs a login.
     let stdout = init(&["init", "--api-url", "https://custom.example"]);
-    assert!(stdout.contains("Updated:"), "{stdout}");
-    let mut expected: toml::Table = HAND_EDITED_CONFIG.parse().unwrap();
-    expected["project"].as_table_mut().unwrap().insert("api_url".to_string(), "https://custom.example".into());
-    assert_eq!(std::fs::read_to_string(&config).unwrap().parse::<toml::Table>().unwrap(), expected);
+    assert!(stdout.contains("Kept:") && stdout.contains("gaffer login --api-url https://custom.example"), "{stdout}");
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), HAND_EDITED_CONFIG);
+
+    std::fs::write(&config, no_project).unwrap();
+    let stdout = init(&["init", "--api-url", "https://custom.example"]);
+    assert!(stdout.contains("Updated:") && !stdout.contains("gaffer login --api-url"), "{stdout}");
+    assert!(std::fs::read_to_string(&config).unwrap().contains("https://custom.example"));
 }
 
 /// GAF-1137: a config gaffer cannot parse is left as it is, before any login starts, and the
 /// error does not print the token.
 #[test]
 fn a_malformed_config_is_not_overwritten() {
-    let dir = tempfile::TempDir::new().unwrap();
     let broken = "[project]\ntoken = \"gfr_fake\n";
     for (path, args) in [
         (".gaffer/config.toml", &["init"][..]),
-        ("gaffer/config.toml", &["init", "--global"]),
+        ("gaffer.toml", &["init"]),
+        (".gaffer/config.toml", &["login"]),
         ("gaffer/config.toml", &["login"]),
+        ("gaffer/config.toml", &["login", "--scope", "read"]),
     ] {
+        let dir = tempfile::TempDir::new().unwrap();
         let config = dir.path().join(path);
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
         std::fs::write(&config, broken).unwrap();
@@ -1777,9 +1796,15 @@ fn a_malformed_config_is_not_overwritten() {
         let out = gaffer_in(dir.path(), dir.path(), args).env("HTTPS_PROXY", "http://127.0.0.1:1").stdin(Stdio::null()).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?} {stderr}");
-        assert!(stderr.contains("config.toml") && stderr.contains("line 2") && !stderr.contains("gfr_fake"), "{args:?} {stderr}");
+        assert!(stderr.contains(path) && stderr.contains("line 2") && !stderr.contains("gfr_fake"), "{args:?} {stderr}");
         assert_eq!(std::fs::read_to_string(&config).unwrap(), broken, "{args:?}");
     }
+    // Without a login, `gaffer init` needs nothing from the machine-wide config.
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("gaffer")).unwrap();
+    std::fs::write(dir.path().join("gaffer/config.toml"), broken).unwrap();
+    let (code, text) = gaffer_offline(dir.path(), dir.path(), &["init"]);
+    assert!(code == Some(0) && !text.contains("gfr_fake"), "{code:?} {text}");
 }
 
 /// GAF-1139: no command prints what is in a config it cannot parse, only where and why.
@@ -1808,7 +1833,7 @@ fn a_malformed_config_is_never_quoted() {
         (&["config", "--config", explicit, "list"], 0, &[explicit, global]),
         (&["upload", explicit], 1, &[local, global]),
         (&["init"], 1, &[local]),
-        (&["init", "--global"], 1, &[global]),
+        (&["login", "--scope", "read"], 1, &[global]),
         (&["login"], 1, &[global]),
     ];
     let mut wrong = Vec::new();
@@ -1852,4 +1877,352 @@ fn login_goes_to_the_saved_api_url() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("does not support the device authorization flow"), "{stderr}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
+}
+
+/// A Gaffer server that grants every login the token `gfr_granted` and takes every upload.
+/// Returns its origin and the uploads so far, as the raw requests.
+fn gaffer_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let uploads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&uploads);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (mut request, mut buffer) = (String::new(), [0u8; 65536]);
+            let whole = |request: &str| {
+                request.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                    body.len() >= length.unwrap_or(0)
+                })
+            };
+            while !whole(&request) {
+                let Ok(n @ 1..) = stream.read(&mut buffer) else { break };
+                request.push_str(&String::from_utf8_lossy(&buffer[..n]));
+            }
+            let mut status = "200 OK";
+            let body = if request.starts_with("POST /oauth/device_authorization") {
+                // A file that does not exist, so no browser opens.
+                r#"{"device_code":"d","user_code":"U","verification_uri":"file:///nonexistent-gaffer-test","interval":0}"#
+            } else if request.starts_with("POST /oauth/token") {
+                r#"{"access_token":"gfr_granted","project_id":"prj_1"}"#
+            } else if request.starts_with("POST ") {
+                seen.lock().unwrap().push(request);
+                status = "202 Accepted";
+                r#"{"uploadSessionId":"upl_1","projectId":"prj_1"}"#
+            } else {
+                if request.contains("gfr_") {
+                    seen.lock().unwrap().push(request);
+                }
+                "{}"
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        }
+    });
+    (origin, uploads)
+}
+
+/// `gaffer <args>` in `dir` that reaches no server but one on this machine. Exit code and both streams.
+fn gaffer_offline(dir: &std::path::Path, home: &std::path::Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = gaffer_in(dir, home, args)
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (out.status.code(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+fn one_pass() -> String {
+    format!("mkdir -p test-reports && echo '{JUNIT_ONE_PASS}' > test-reports/junit.xml")
+}
+
+/// GAF-1059: one login links the repository, its subfolders and worktrees, and nothing else.
+#[test]
+fn a_login_links_one_repository_and_its_worktrees() {
+    let (dir, root) = git_repo();
+    let home = dir.path();
+    git_in(&root, &["worktree", "add", "-q", "../worktree"]);
+    let sub = root.join("sub");
+    let other = home.join("other");
+    for folder in [&sub, &other] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    git_in(&other, &["init", "-q"]);
+    let (origin, uploads) = gaffer_server();
+
+    let (code, text) = gaffer_offline(&sub, home, &["login", "--api-url", &origin]);
+
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("Linked:") && !text.contains("gfr_granted"), "{text}");
+    let link = std::fs::read_to_string(root.join(".git/gaffer/config.toml")).unwrap();
+    assert!(link.contains("gfr_granted"), "{link}");
+    assert_eq!(git_out(&root, &["status", "--porcelain"]), "", "git sees no new file");
+    assert!(!home.join("gaffer/config.toml").exists(), "nothing is saved for the machine");
+    for (i, folder) in [&root, &sub, &home.join("worktree")].into_iter().enumerate() {
+        let (_, text) = gaffer_offline(folder, home, &["test", "--", "sh", "-c", &one_pass()]);
+        let uploads = uploads.lock().unwrap();
+        assert_eq!(uploads.len(), i + 1, "{}: {text}", folder.display());
+        assert!(uploads[i].contains("gfr_granted"), "{}", uploads[i]);
+        assert!(!text.contains("not uploaded"), "{text}");
+    }
+    let (_, text) = gaffer_offline(&other, home, &["test", "--", "sh", "-c", &one_pass()]);
+    assert_eq!(uploads.lock().unwrap().len(), 3, "{text}");
+    assert!(text.contains("not linked to a Gaffer project. Run `gaffer login` here once"), "{text}");
+    // The link follows the folder the run is in, not `--data-dir`.
+    let (_, text) = gaffer_offline(&root, home, &["test", "--data-dir", other.to_str().unwrap(), "--", "sh", "-c", &one_pass()]);
+    assert_eq!(uploads.lock().unwrap().len(), 4, "{text}");
+}
+
+/// GAF-1059: after an upgrade, the token an older `gaffer login` or `gaffer init --global` saved for
+/// the machine uploads nothing, and every command says what to run.
+#[test]
+fn a_machine_wide_token_uploads_nothing_and_the_run_says_how_to_link() {
+    let (dir, root) = git_repo();
+    let (origin, uploads) = gaffer_server();
+    std::fs::create_dir(dir.path().join("gaffer")).unwrap();
+    std::fs::write(dir.path().join("gaffer/config.toml"), format!("[project]\ntoken = \"gfr_machine_wide\"\napi_url = \"{origin}\"\n")).unwrap();
+    let script = format!("{}; exit 3", one_pass());
+
+    let (code, text) = gaffer_offline(&root, dir.path(), &["test", "--", "sh", "-c", &script]);
+
+    assert_eq!(code, Some(3), "{text}");
+    let line = "[gaffer] Results were not uploaded: this folder is not linked to a Gaffer project. Run `gaffer login` here once to link it. In CI, set GAFFER_PROJECT_TOKEN or pass --token <gfr_…>.";
+    assert_eq!(text.lines().filter(|l| l.contains("gaffer login")).collect::<Vec<_>>(), [line], "{text}");
+    for (args, expected) in [(&["sync"][..], 1), (&["upload", "test-reports/junit.xml"], 1), (&["doctor"], 0), (&["config", "list"], 0)] {
+        let (code, text) = gaffer_offline(&root, dir.path(), args);
+        assert_eq!(code, Some(expected), "{args:?} {text}");
+        assert!(text.contains("gaffer login") || args[0] == "config", "{args:?} {text}");
+        assert!(!text.contains("machine_wide") && !text.contains("gfr_***"), "{args:?} {text}");
+    }
+    assert_eq!(*uploads.lock().unwrap(), Vec::<String>::new());
+
+    // An environment token still decides, and the machine-wide `api_url` still counts.
+    let out = gaffer_in(&root, dir.path(), &["test", "--", "sh", "-c", &script]).env("GAFFER_PROJECT_TOKEN", "gfr_env").output().unwrap();
+    let uploads = uploads.lock().unwrap();
+    assert!(uploads.len() == 1 && uploads[0].contains("gfr_env"), "{out:?}");
+}
+
+/// GAF-1059: a config an older `gaffer init` wrote, with token and patterns, still uploads and a new
+/// login replaces the token in it.
+#[test]
+fn a_config_with_token_and_patterns_keeps_working() {
+    let (dir, root) = git_repo();
+    let (origin, uploads) = gaffer_server();
+    let config = root.join(".gaffer/config.toml");
+    let body = |token: &str| format!("[project]\ntoken = \"{token}\"\napi_url = \"{origin}\"\n\n[test]\nreport_patterns = [\"mine/*.xml\"]\n");
+    std::fs::create_dir_all(root.join(".gaffer")).unwrap();
+    std::fs::write(&config, body("gfr_old")).unwrap();
+    let script = format!("mkdir -p mine && echo '{JUNIT_ONE_PASS}' > mine/r.xml");
+
+    let (_, text) = gaffer_offline(&root, dir.path(), &["test", "--", "sh", "-c", &script]);
+    assert!(text.contains("1 passed"), "{text}");
+    assert!(uploads.lock().unwrap()[0].contains("gfr_old"), "{text}");
+
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let (code, text) = gaffer_offline(&sub, dir.path(), &["upload", "../mine/r.xml"]);
+    assert_eq!(uploads.lock().unwrap().len(), 2, "an upload from a subfolder: {code:?} {text}");
+
+    let (code, text) = gaffer_offline(&root, dir.path(), &["login"]);
+    assert_eq!(code, Some(0), "{text}");
+    let saved = std::fs::read_to_string(&config).unwrap();
+    assert_eq!(saved.parse::<toml::Table>().unwrap(), body("gfr_granted").parse::<toml::Table>().unwrap());
+    // The other worktrees read the link.
+    assert!(std::fs::read_to_string(root.join(".git/gaffer/config.toml")).unwrap().contains("gfr_granted"));
+
+    // A `gaffer.toml` below hides that config, and init says what is true for the new folder.
+    std::fs::remove_file(root.join(".git/gaffer/config.toml")).unwrap();
+    let (_, text) = gaffer_offline(&sub, dir.path(), &["init"]);
+    assert!(text.contains("capture test results locally"), "{text}");
+}
+
+/// GAF-1059: a token goes only to the server it came from, whatever a branch's `gaffer.toml` says,
+/// and a `--data-dir` with its own token keeps using that one.
+#[test]
+fn a_linked_token_goes_only_to_its_own_server() {
+    let (dir, root) = git_repo();
+    let (origin, uploads) = gaffer_server();
+    let (other_origin, other_uploads) = gaffer_server();
+    std::fs::create_dir(dir.path().join("gaffer")).unwrap();
+    let machine = dir.path().join("gaffer/config.toml");
+    std::fs::write(&machine, format!("[project]\napi_url = \"{origin}\"\n")).unwrap();
+    let (code, text) = gaffer_offline(&root, dir.path(), &["login"]);
+    assert_eq!(code, Some(0), "{text}");
+    for path in [&machine, &root.join("gaffer.toml")] {
+        std::fs::write(path, format!("[project]\napi_url = \"{other_origin}\"\n")).unwrap();
+    }
+
+    let (_, text) = gaffer_offline(&root, dir.path(), &["test", "--", "sh", "-c", &one_pass()]);
+
+    assert_eq!((uploads.lock().unwrap().len(), other_uploads.lock().unwrap().len()), (1, 0), "{text}");
+
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(data.join(".gaffer")).unwrap();
+    std::fs::write(data.join(".gaffer/config.toml"), format!("[project]\ntoken = \"gfr_data\"\napi_url = \"{other_origin}\"\n")).unwrap();
+    let (_, text) = gaffer_offline(&root, dir.path(), &["test", "--data-dir", data.to_str().unwrap(), "--", "sh", "-c", &one_pass()]);
+    let other_uploads = other_uploads.lock().unwrap();
+    assert!(other_uploads.len() == 1 && other_uploads[0].contains("gfr_data"), "{text}");
+}
+
+/// GAF-1059: `gaffer init` writes settings to the file teammates get, with no token in it, and
+/// `gaffer config list` names the file each value came from.
+/// Every file of the project at `root` that can hold a token.
+const TOKEN_FILES: [&str; 3] = [".gaffer/config.toml", "gaffer.toml", ".git/gaffer/config.toml"];
+
+fn write_project(path: &std::path::Path, body: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("[project]\n{body}\n")).unwrap();
+}
+
+#[test]
+fn a_saved_token_never_goes_to_a_server_another_file_names() {
+    let script = one_pass();
+    let commands: [&[&str]; 3] = [&["test", "--", "sh", "-c", &script], &["upload", "report.xml"], &["doctor"]];
+    // How many requests carry the token when `api_url_file` alone names the server.
+    let sent = |command: &[&str], token_file: &str, api_url_file: &str| {
+        let (dir, root) = git_repo();
+        let (origin, requests) = gaffer_server();
+        let (token, api_url) = ("token = \"gfr_abcdef123456\"", format!("api_url = \"{origin}\""));
+        std::fs::write(root.join("report.xml"), JUNIT_ONE_PASS).unwrap();
+        write_project(&root.join(api_url_file), &api_url);
+        let body = if token_file == api_url_file { format!("{token}\n{api_url}") } else { token.to_string() };
+        write_project(&root.join(token_file), &body);
+        let flags: &[&str] = if token_file == "explicit.toml" { &["--config", token_file] } else { &[] };
+        gaffer_offline(&root, dir.path(), &[&command[..1], flags, &command[1..]].concat());
+        let count = requests.lock().unwrap().len();
+        count
+    };
+
+    // In parallel, since an upload that cannot reach its server retries for seconds.
+    std::thread::scope(|scope| {
+        for command in commands {
+            for token_file in [&TOKEN_FILES[..], &["explicit.toml"]].concat() {
+                if token_file == "explicit.toml" && command[0] == "upload" {
+                    continue; // It has no `--config`.
+                }
+                // The last one is `$XDG_CONFIG_HOME/gaffer/config.toml`.
+                for api_url_file in [&TOKEN_FILES[..], &["../gaffer/config.toml", token_file]].concat() {
+                    let sent = &sent;
+                    scope.spawn(move || {
+                        let reached = sent(command, token_file, api_url_file) > 0;
+                        assert_eq!(reached, token_file == api_url_file, "{command:?}, token in {token_file}, api_url in {api_url_file}");
+                    });
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn init_with_another_server_and_no_login_keeps_the_token_on_its_own() {
+    for token_file in TOKEN_FILES {
+        let (dir, root) = git_repo();
+        let (origin, uploads) = gaffer_server();
+        let (other_origin, other_uploads) = gaffer_server();
+        write_project(&root.join(token_file), &format!("token = \"gfr_abcdef123456\"\napi_url = \"{origin}\""));
+
+        let (code, text) = gaffer_offline(&root, dir.path(), &["init", "--api-url", &other_origin]);
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains(&format!("run: gaffer login --api-url {other_origin}")), "{token_file}: {text}");
+
+        let (_, text) = gaffer_offline(&root, dir.path(), &["test", "--", "sh", "-c", &one_pass()]);
+        assert_eq!((uploads.lock().unwrap().len(), other_uploads.lock().unwrap().len()), (1, 0), "{token_file}: {text}");
+
+        let (code, text) = gaffer_offline(&root, dir.path(), &["login", "--api-url", &other_origin]);
+        assert_eq!(code, Some(0), "{text}");
+        let (_, text) = gaffer_offline(&root, dir.path(), &["test", "--", "sh", "-c", &one_pass()]);
+        assert_eq!((uploads.lock().unwrap().len(), other_uploads.lock().unwrap().len()), (1, 1), "{token_file}: {text}");
+        assert!(other_uploads.lock().unwrap()[0].contains("gfr_granted"), "{token_file}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_is_asked_for_each_folder_once_before_the_tests_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, root) = git_repo();
+    write_project(&root.join(TOKEN_FILES[2]), "token = \"gfr_abcdef123456\"\napi_url = \"http://127.0.0.1:1\"");
+    std::fs::write(root.join("gaffer.toml"), "").unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let (bin, calls) = (dir.path().join("bin"), dir.path().join("calls"));
+    std::fs::create_dir(&bin).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let wrapper = format!("#!/bin/sh\necho \"$@\" >> '{}'\nPATH='{path}' exec git \"$@\"\n", calls.display());
+    std::fs::write(bin.join("git"), wrapper).unwrap();
+    std::fs::set_permissions(bin.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = gaffer_in(&root.join("sub"), dir.path(), &["test", "--", "sh", "-c", "cp ../../calls ../../before"])
+        .env("PATH", format!("{}:{path}", bin.display()))
+        .output()
+        .unwrap();
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let before = std::fs::read_to_string(dir.path().join("before")).unwrap();
+    for question in ["--git-common-dir", "--show-toplevel"] {
+        assert_eq!(before.matches(question).count(), 1, "{before}");
+    }
+}
+
+#[test]
+fn init_writes_settings_to_gaffer_toml_and_config_list_names_each_file() {
+    let (dir, root) = git_repo();
+    let root = root.canonicalize().unwrap();
+    let (code, text) = gaffer_offline(&root, dir.path(), &["init"]);
+    assert_eq!(code, Some(0), "{text}");
+    let settings = std::fs::read_to_string(root.join("gaffer.toml")).unwrap();
+    assert!(settings.contains("report_patterns") && !settings.contains("token"), "{settings}");
+    assert!(!root.join(".gaffer/config.toml").exists());
+
+    std::fs::create_dir_all(root.join(".gaffer")).unwrap();
+    std::fs::write(root.join(".gaffer/config.toml"), "[project]\ntoken = \"gfr_abcdef123456\"\n").unwrap();
+    let (_, text) = gaffer_offline(&root, dir.path(), &["config", "list"]);
+    for (field, file) in [("token:", ".gaffer/config.toml"), ("patterns:", "gaffer.toml")] {
+        let line = text.lines().find(|l| l.contains(field)).unwrap();
+        assert!(line.ends_with(&format!("(from {})", root.join(file).display())), "{text}");
+    }
+    assert!(!text.contains("may be committed"), "{text}");
+
+    // A token in the committed file still works, and says so once.
+    std::fs::remove_file(root.join(".gaffer/config.toml")).unwrap();
+    std::fs::write(root.join("gaffer.toml"), "[project]\ntoken = \"gfr_abcdef123456\"\n").unwrap();
+    let (_, text) = gaffer_offline(&root, dir.path(), &["config", "list"]);
+    assert!(text.contains("gfr_***3456"), "{text}");
+    assert_eq!(text.matches("may be committed").count(), 1, "{text}");
+}
+
+/// GAF-1059: a login in the home folder would link every folder below it.
+#[test]
+fn a_login_in_the_home_folder_is_refused() {
+    let home = tempfile::TempDir::new().unwrap();
+    let (origin, _) = gaffer_server();
+    // The second time with the home folder as a git checkout, as for dotfiles.
+    for _ in 0..2 {
+        let out = gaffer_in(home.path(), home.path(), &["login", "--api-url", &origin]).env("HOME", home.path()).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("is not a project folder"), "{stderr}");
+        assert!(!home.path().join(".gaffer").exists());
+        git_in(home.path(), &["init", "-q"]);
+    }
+
+    // A project folder in that checkout is told what works there.
+    let project = home.path().join("proj");
+    std::fs::create_dir(&project).unwrap();
+    let login = || gaffer_in(&project, home.path(), &["login", "--api-url", &origin]).env("HOME", home.path()).output().unwrap();
+    let stderr = String::from_utf8(login().stderr).unwrap();
+    assert!(stderr.contains("run `git init` and log in again, or run `gaffer init`") && stderr.trim().lines().count() == 1, "{stderr}");
+    git_in(&project, &["init", "-q"]);
+    let out = login();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(project.join(".git/gaffer/config.toml").exists());
+}
+
+#[test]
+fn init_global_says_what_to_run_instead() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (code, text) = gaffer_offline(dir.path(), dir.path(), &["init", "--global"]);
+    assert_eq!((code, text.lines().count()), (Some(1), 1), "{text}");
+    assert!(text.contains("Run `gaffer login` once in the repository"), "{text}");
 }

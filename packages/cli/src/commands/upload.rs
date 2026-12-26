@@ -34,7 +34,9 @@ pub struct UploadArgs {
 /// * `2` — server error (5xx, 429, network).
 /// * `3` — unexpected (panic in a part task, JSON parse, runtime init).
 pub fn run(args: UploadArgs) -> i32 {
-    let (saved_token, saved_api_url) = crate::config::saved_credentials(Path::new("."));
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let token_given = args.token.as_deref().is_some_and(|t| !t.is_empty()) || crate::config::token_from_env().is_some();
+    let (saved_token, saved_api_url) = crate::config::saved_credentials(&cwd, token_given);
     let api_url = args
         .api_url
         .or_else(|| std::env::var("GAFFER_API_URL").ok())
@@ -133,7 +135,7 @@ fn resolve_token(
 
     Err(UploadError::user(
         "missing_token",
-        "Project token not provided. Run `gaffer login`. In CI, set GAFFER_PROJECT_TOKEN, pass --token, \
+        "Project token not provided. Run `gaffer login` here once to link this folder to a project. In CI, set GAFFER_PROJECT_TOKEN, pass --token, \
          or on GitHub Actions grant `permissions: id-token: write` so gaffer can authenticate automatically.",
     ))
 }
@@ -270,7 +272,7 @@ fn classify_cause(err: &UploadError) -> &'static str {
 fn suggested_fix(err: &UploadError) -> &'static str {
     match err {
         UploadError::UserError { kind, .. } => match *kind {
-            "missing_token" => "run `gaffer login`; in CI set GAFFER_PROJECT_TOKEN, pass --token <gfr_…>, or on GitHub Actions grant `permissions: id-token: write` for automatic auth",
+            "missing_token" => "run `gaffer login` in this folder; in CI set GAFFER_PROJECT_TOKEN, pass --token <gfr_…>, or on GitHub Actions grant `permissions: id-token: write` for automatic auth",
             "oidc_rejected" => "follow the dashboard's message above (for an unlinked repository, connect it to a Gaffer project), or set GAFFER_PROJECT_TOKEN",
             "no_files" => "verify the path or glob expands to at least one file",
             "file_too_large" => "raise --max-file-size-mb or split the file",
@@ -396,24 +398,10 @@ mod tests {
     }
 
     #[test]
-    fn resolve_token_uses_the_login_token_when_no_env_var_is_set() {
+    fn resolve_token_uses_the_saved_token_when_no_env_var_is_set() {
         let _lock = ENV_MUTEX.lock().unwrap();
         clear_token_env();
-        let global = tempfile::TempDir::new().unwrap();
-        let cwd = tempfile::TempDir::new().unwrap();
-        let original_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("XDG_CONFIG_HOME", global.path());
-
-        crate::config::write_global_config(Some("gfr_saved"), Some("https://gaffer.example")).unwrap();
-        let (saved_token, saved_api_url) = crate::config::saved_credentials(cwd.path());
-        let result = resolve_token(None, saved_token, None);
-
-        match original_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        assert_eq!(result.unwrap(), "gfr_saved");
-        assert_eq!(saved_api_url.as_deref(), Some("https://gaffer.example"));
+        assert_eq!(resolve_token(None, Some("gfr_saved".to_string()), None).unwrap(), "gfr_saved");
     }
 
     #[test]

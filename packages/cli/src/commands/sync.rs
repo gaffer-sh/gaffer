@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use gaffer_core::types::GafferConfig;
 use gaffer_core::GafferCore;
 
-use crate::config::Config;
+use crate::config::{Config, NOT_LINKED};
 use crate::output::summary;
 
 /// Force sync all pending uploads. `retry_exhausted` re-queues uploads that ran
@@ -28,7 +28,7 @@ pub fn run(config: &Config, retry_exhausted: bool, purge_exhausted: bool) -> Res
     }
     if config.token.is_none() {
         anyhow::bail!(
-            "No token configured. Set GAFFER_PROJECT_TOKEN, add token to gaffer.toml, or on GitHub \
+            "No token configured: {NOT_LINKED} In CI, set GAFFER_PROJECT_TOKEN, or on GitHub \
              Actions grant `permissions: id-token: write` for automatic authentication."
         );
     }

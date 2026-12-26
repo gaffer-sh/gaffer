@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use serde::Deserialize;
 
+use crate::commands::init;
 use crate::config;
 
 /// Matches `gaffer-core`'s own `DEFAULT_API_URL` constants (sync.rs, upload.rs).
@@ -297,10 +298,23 @@ fn dashboard_url(origin: &str, project_id: &str) -> String {
     format!("{}/projects/{project_id}", origin.trim_end_matches('/'))
 }
 
-/// `gaffer login`: authenticate this machine and store the credential in the
-/// global config, so `gaffer test` works from any directory.
+/// `gaffer login`: link the project in the current folder and save its upload token where only
+/// that project reads it. Any other scope is an account key, which uploads nothing and goes in
+/// the global config.
 pub fn run(api_url: Option<&str>, scope: &str) -> Result<()> {
-    let saved_api_url = config::saved_global_api_url()?;
+    let uploads = scope.starts_with(UPLOAD_SCOPE);
+    let dir = std::env::current_dir().context("Could not read the current folder")?;
+    let global_api_url = config::saved_global_api_url()?;
+    let (path, saved_api_url) = if uploads {
+        let link = config::link(&dir);
+        config::check_link(&link.path, &dir)?;
+        config::saved_project(&link.path)?;
+        (link.path, link.api_url)
+    } else {
+        let path = config::global_config_path()
+            .context("Cannot determine home directory. Set $HOME or $XDG_CONFIG_HOME.")?;
+        (path, global_api_url)
+    };
     let api_base = api_url.or(saved_api_url.as_deref()).unwrap_or(DEFAULT_API_URL);
 
     let credential = authenticate(api_base, scope).map_err(|e| match e {
@@ -310,23 +324,28 @@ pub fn run(api_url: Option<&str>, scope: &str) -> Result<()> {
         DeviceFlowError::Failed(inner) => inner,
     })?;
 
-    config::write_global_config(Some(&credential.access_token), api_url)
-        .context("Failed to write global config")?;
-
-    let global_path = config::global_config_path()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "~/.config/gaffer/config.toml".to_string());
+    if uploads {
+        if let Some(folder) = config::local_folder(&path) {
+            init::ensure_gitignore(folder);
+        }
+        config::save_token(&path, &dir, &credential.access_token, api_base)
+    } else {
+        config::save(&path, Some(&credential.access_token), api_url, None)
+    }
+    .with_context(|| format!("Failed to write {}", path.display()))?;
 
     println!();
-    println!("  {} {}", "Authenticated:".green().bold(), global_path);
+    println!("  {} {}", if uploads { "Linked:" } else { "Authenticated:" }.green().bold(), path.display());
     if let Some(project_id) = &credential.project_id {
         println!("  {} {}", "Project:".bold(), project_id);
         println!("  {} {}", "Dashboard:".bold(), dashboard_url(api_base, project_id));
     }
-    println!(
-        "  Run {} from any directory to capture and sync test results.",
-        "gaffer test -- <your test command>".bold()
-    );
+    if uploads {
+        println!(
+            "  Run {} to capture and sync test results. Link each other repository the same way, once.",
+            "gaffer test -- <your test command>".bold()
+        );
+    }
     println!();
 
     Ok(())

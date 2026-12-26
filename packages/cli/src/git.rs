@@ -1,7 +1,9 @@
 //! Git metadata detection — branch name and commit SHA.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, PoisonError};
 
 use gaffer_core::types::CiContext;
 use gaffer_core::upload::CommitMetadata;
@@ -172,6 +174,12 @@ pub fn store_path(project_root: &Path, data_dir_given: bool) -> PathBuf {
     }
 }
 
+/// Where the token of the repository holding `dir` is saved (GAF-1059): next to its run store, so
+/// every worktree has it and git never commits it. `None` outside git.
+pub fn link_path(dir: &Path) -> Option<PathBuf> {
+    Some(git_common_dir(dir)?.join("gaffer").join("config.toml"))
+}
+
 /// The files changed against `base`, else the default branch (`origin/HEAD`, else
 /// `origin/main`, else `main`): the working tree against the merge-base of the base and
 /// HEAD, plus untracked files, relative to `project_root` and only those under it.
@@ -254,7 +262,22 @@ fn git_stdout(dir: &Path, args: &[&str], run: Run) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// The nearest folder at or above `dir` that holds a `.git`, else `dir`: `repo_root` without a
+/// git process, for what runs before the tests start.
+pub fn checkout_top(dir: &Path) -> &Path {
+    let is_top = |d: &&Path| d.join(".git").is_file() || d.join(".git/HEAD").exists();
+    dir.ancestors().find(is_top).unwrap_or(dir)
+}
+
+/// Asked once per checkout: a run needs it for the link and for the store, before the tests start.
 fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    static KNOWN: Mutex<BTreeMap<PathBuf, Option<PathBuf>>> = Mutex::new(BTreeMap::new());
+    let top = checkout_top(dir);
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    known.entry(top.to_path_buf()).or_insert_with(|| read_git_common_dir(top)).clone()
+}
+
+fn read_git_common_dir(dir: &Path) -> Option<PathBuf> {
     let output = git()
         .arg("-C")
         .arg(dir)

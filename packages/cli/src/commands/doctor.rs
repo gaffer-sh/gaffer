@@ -10,7 +10,7 @@ use colored::Colorize;
 use gaffer_core::types::{ExhaustedUpload, GafferConfig};
 use gaffer_core::GafferCore;
 
-use crate::config::Config;
+use crate::config::{Config, NOT_LINKED};
 use crate::discovery;
 use crate::framework;
 use crate::git;
@@ -62,9 +62,11 @@ pub fn run(config: &Config) -> Result<()> {
 
 fn check_config(config: &Config) {
     // Show config layers
-    match &config.sources.local_config_path {
-        Some(path) => pass("Local config", &format!("{}", path.display())),
-        None => info("Local config", "Not found (walked up from project root)"),
+    for path in &config.sources.local_config_paths {
+        pass("Local config", &format!("{}", path.display()));
+    }
+    if config.sources.local_config_paths.is_empty() {
+        info("Local config", "Not found (walked up from project root)");
     }
 
     match &config.sources.global_config_path {
@@ -82,7 +84,7 @@ fn check_config(config: &Config) {
 
     // Check for orphaned .gaffer/ directories (data.db but no config.toml)
     let gaffer_dir = config.project_root.join(".gaffer");
-    if gaffer_dir.join("data.db").exists() && !gaffer_dir.join("config.toml").exists() {
+    if gaffer_dir.join("data.db").exists() && !gaffer_dir.join("config.toml").exists() && !config.project_root.join("gaffer.toml").exists() {
         warn(
             "Orphaned dir",
             &format!(
@@ -131,7 +133,7 @@ fn check_token(config: &Config) {
     match &config.token {
         None => match &config.oidc_error {
             Some(reason) => fail("Token", reason),
-            None => warn("Token", "Not configured (local-only mode, no cloud sync)"),
+            None => warn("Token", &format!("Not configured: {NOT_LINKED}")),
         },
         Some(token) => {
             let masked = format!("{} from {}", crate::config::mask_token(token), config.sources.token);

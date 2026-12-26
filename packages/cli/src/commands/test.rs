@@ -12,7 +12,7 @@ use gaffer_core::types::{AffectedCommand, CiContext, CoverageSummary, GafferConf
 use gaffer_core::GafferCore;
 
 use crate::commands::{affected_tests, selection_audit};
-use crate::config::Config;
+use crate::config::{Config, ConfigSource, NOT_LINKED};
 use crate::discovery;
 use crate::framework;
 use crate::git;
@@ -554,8 +554,8 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
         eprintln!("\n[gaffer] Error: results were not uploaded. {reason}");
     } else if config.token.is_none() {
         eprintln!(
-            "\n[gaffer] Results were not uploaded: no project token. \
-             Run `gaffer login`. In CI, set GAFFER_PROJECT_TOKEN or pass --token <gfr_…>."
+            "\n[gaffer] Results were not uploaded: {NOT_LINKED} \
+             In CI, set GAFFER_PROJECT_TOKEN or pass --token <gfr_…>."
         );
     }
 
@@ -581,9 +581,13 @@ pub fn run(config: &Config, commands: &[AffectedCommand], affected_root: Option<
                 "\n[gaffer] No report files found. Looked for files written during this run matching:\n  {}\n\
                  \n\
                  Set your test runner to write a report to one of those paths (`gaffer init` shows how for the runners it detects),\n\
-                 add its path to report_patterns under [test] in .gaffer/config.toml,\n\
+                 add its path to report_patterns under [test] in {},\n\
                  or use: gaffer test --report path/to/junit.xml -- <command>",
-                shown_patterns(&config.report_patterns).join("\n  ")
+                shown_patterns(&config.report_patterns).join("\n  "),
+                match &config.sources.report_patterns {
+                    ConfigSource::LocalConfig(path) => path.display().to_string(),
+                    _ => "gaffer.toml".to_string(),
+                }
             );
         }
     } else if !explicit_reports.is_empty() && recognized_files == 0 {

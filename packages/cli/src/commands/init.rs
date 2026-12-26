@@ -1,5 +1,4 @@
 //! `gaffer init` — interactive setup: framework detection, reporter guidance, auth, config generation.
-//! `gaffer init --global` — set up global authentication (writes to ~/.config/gaffer/).
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -28,9 +27,21 @@ const MONOREPO_MARKERS: &[&str] = &[
 ];
 
 pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
-    let config_path = project_root.join(".gaffer/config.toml");
-    let (saved_token, saved_api_url) = config::saved_project(&config_path)?;
-    let api_base = api_url.or(saved_api_url.as_deref()).unwrap_or(DEFAULT_API_URL);
+    // Settings go in the file teammates get, unless an older `gaffer init` wrote the other one.
+    let settings_path = match project_root.join(".gaffer/config.toml") {
+        old if old.exists() => old,
+        _ => project_root.join("gaffer.toml"),
+    };
+    let (settings_token, _) = config::saved_project(&settings_path)?;
+    // A server saved next to a token is where that token goes, so only a new login changes it.
+    let settings_api_url = api_url.filter(|_| settings_token.is_none());
+    // At the top of the repository `gaffer init` links all of it, below only its own folder.
+    let mut link = config::link(project_root);
+    if !config::is_repo_root(project_root) {
+        link.path = project_root.join(".gaffer/config.toml");
+    }
+    config::saved_project(&link.path)?;
+    let api_base = api_url.or(link.api_url.as_deref()).unwrap_or(DEFAULT_API_URL);
 
     println!();
 
@@ -74,6 +85,8 @@ pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
     // 3. Cloud auth (optional; skipped as a no when stdin is not a terminal)
     let interactive = std::io::stdin().is_terminal();
     let token = if ask_cloud_connect(interactive, prompt_cloud_connect)? {
+        config::saved_global_api_url()?;
+        config::check_link(&link.path, project_root)?;
         match authenticate(api_base) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -101,23 +114,38 @@ pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
     // 4. Update .gitignore (before writing config, since config may contain a token)
     ensure_gitignore(project_root);
 
-    // 5. Write .gaffer/config.toml
+    // 5. Write the settings, then the token to the file git does not commit
     let patterns: Vec<String> = crate::config::DEFAULT_REPORT_PATTERNS.iter().map(|s| s.to_string()).collect();
-    let written = match config_path.exists() {
+    let written = match settings_path.exists() {
         false => "Created:",
-        true if token.is_some() || api_url.is_some() => "Updated:",
+        true if settings_api_url.is_some() => "Updated:",
         true => "Kept:",
     };
-    config::write_config(project_root, token.as_deref(), api_url, &patterns)
-        .context("Failed to write .gaffer/config.toml")?;
-    println!("  {} {}", written.green().bold(), config_path.display());
+    config::save(&settings_path, None, settings_api_url, Some(&patterns))
+        .with_context(|| format!("Failed to write {}", settings_path.display()))?;
+    println!("  {} {}", written.green().bold(), settings_path.display());
+    if let Some(token) = &token {
+        config::save_token(&link.path, project_root, token, api_base)
+            .with_context(|| format!("Failed to write {}", link.path.display()))?;
+        println!("  {} {}", "Linked:".green().bold(), link.path.display());
+    }
+    let mut linked = token.is_some() || link.linked;
+    // A new `gaffer.toml` hides a config in a folder above, and a token in it.
+    if written == "Created:" || api_url.is_some() {
+        let (saved_token, server) = config::saved_credentials(project_root, false);
+        linked = saved_token.is_some();
+        let server = server.as_deref().unwrap_or(DEFAULT_API_URL);
+        if let Some(url) = api_url.filter(|url| linked && url.trim_end_matches('/') != server.trim_end_matches('/')) {
+            println!("  {} The saved token still goes to {server}. To connect to {url}, run: gaffer login --api-url {url}", "Note:".bold());
+        }
+    }
 
     // 6. GitHub Actions upload workflow (only when the repo has .github/workflows)
     workflow_step(project_root, &frameworks)?;
 
     // 7. Done
     println!();
-    if token.is_some() || saved_token.is_some() {
+    if linked {
         println!(
             "  {} Run: {} to capture and sync test results.",
             "Done!".green().bold(),
@@ -141,48 +169,6 @@ pub fn run(project_root: &Path, api_url: Option<&str>) -> Result<()> {
             );
         }
     }
-    println!();
-
-    Ok(())
-}
-
-/// `gaffer init --global` — authenticate and write to the global config directory.
-/// Skips framework detection, reporter guidance, report patterns, and .gitignore.
-pub fn run_global(api_url: Option<&str>) -> Result<()> {
-    let saved_api_url = config::saved_global_api_url()?;
-    let api_base = api_url.or(saved_api_url.as_deref()).unwrap_or(DEFAULT_API_URL);
-
-    println!();
-    println!("  {} Setting up global Gaffer authentication", "Global:".bold());
-    println!("  This token will be used as a fallback when no local .gaffer/config.toml exists.");
-    println!();
-
-    // Auth flow
-    let token = match authenticate(api_base) {
-        Ok(t) => t,
-        Err(e) => {
-            anyhow::bail!("Authentication failed: {}. Please check your network and try again.", e);
-        }
-    };
-
-    // Write global config (auth only — no report patterns)
-    config::write_global_config(Some(&token), api_url)
-        .context("Failed to write global config")?;
-
-    let global_path = config::global_config_path()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "~/.config/gaffer/config.toml".to_string());
-    println!("  {} {}", "Created:".green().bold(), global_path);
-
-    println!();
-    println!(
-        "  {} {} now works from any directory.",
-        "Done!".green().bold(),
-        "gaffer test".bold()
-    );
-    println!(
-        "  Local .gaffer/config.toml files will take priority over this global config."
-    );
     println!();
 
     Ok(())
@@ -559,7 +545,7 @@ fn workflow_step(project_root: &Path, frameworks: &[Framework]) -> Result<()> {
 }
 
 /// Append `.gaffer/` to `.gitignore` unless it is already there; create the file when there is none.
-fn ensure_gitignore(project_root: &Path) {
+pub fn ensure_gitignore(project_root: &Path) {
     let gitignore_path = project_root.join(".gitignore");
     let content = match std::fs::read_to_string(&gitignore_path) {
         Ok(c) => c,

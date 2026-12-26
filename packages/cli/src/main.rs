@@ -5,7 +5,7 @@
 //!   gaffer test --config path/to/config.toml -- pnpm test
 //!   gaffer sync
 //!   gaffer login
-//!   gaffer init [--global]
+//!   gaffer init
 //!   gaffer config list
 
 mod commands;
@@ -244,8 +244,10 @@ enum Commands {
         purge_exhausted: bool,
     },
 
-    /// Authenticate this machine and store the credential in the global config.
+    /// Link this repository to a Gaffer project, so its runs upload there.
     ///
+    /// Run it once per repository; its worktrees share the link. Outside a git
+    /// checkout it links the current folder.
     /// Runs the RFC 8628 device authorization flow: prints a short code, opens
     /// the browser, and waits for you to approve. Requires a deployment that
     /// serves `/oauth/device_authorization`; on older ones use `gaffer init`,
@@ -257,7 +259,8 @@ enum Commands {
 
         /// OAuth scope to request. `upload` mints a project-scoped gfr_ token
         /// (you pick the project in the browser); `read` mints an
-        /// account-scoped gaf_ API key.
+        /// account-scoped gaf_ API key, saves it in the global config and
+        /// links nothing.
         #[arg(long, default_value = commands::login::UPLOAD_SCOPE)]
         scope: String,
     },
@@ -268,8 +271,8 @@ enum Commands {
         #[arg(long)]
         api_url: Option<String>,
 
-        /// Set up global authentication (writes to ~/.config/gaffer/)
-        #[arg(long)]
+        /// Removed (GAF-1059); kept so the error names the command to run.
+        #[arg(long, hide = true)]
         global: bool,
     },
 
@@ -459,6 +462,7 @@ fn main() {
                 api_url.as_deref(),
                 &reports,
                 &project_root,
+                &resolve_data_dir(None),
                 config.as_deref(),
             );
             config.db_path = git::store_path(&config.project_root, data_dir.is_some());
@@ -565,6 +569,7 @@ fn main() {
                 api_url.as_deref(),
                 &[],
                 &project_root,
+                &resolve_data_dir(None),
                 config.as_deref(),
             );
             config.db_path = git::store_path(&config.project_root, data_dir.is_some());
@@ -614,6 +619,7 @@ fn main() {
                 api_url.as_deref(),
                 &[],
                 &project_root,
+                &resolve_data_dir(None),
                 config.as_deref(),
             );
             config.db_path = git::store_path(&config.project_root, data_dir.is_some());
@@ -630,16 +636,13 @@ fn main() {
         }
         Commands::Init { api_url, global } => {
             if global {
-                if let Err(e) = commands::init::run_global(api_url.as_deref()) {
-                    eprintln!("[gaffer] Error: {:#}", e);
-                    process::exit(1);
-                }
-            } else {
-                let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                if let Err(e) = commands::init::run(&project_root, api_url.as_deref()) {
-                    eprintln!("[gaffer] Error: {:#}", e);
-                    process::exit(1);
-                }
+                eprintln!("[gaffer] Error: `gaffer init --global` was removed: each repository is linked to its own project. Run `gaffer login` once in the repository.");
+                process::exit(1);
+            }
+            let project_root = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if let Err(e) = commands::init::run(&project_root, api_url.as_deref()) {
+                eprintln!("[gaffer] Error: {:#}", e);
+                process::exit(1);
             }
         }
         Commands::Query {
@@ -656,7 +659,7 @@ fn main() {
         }
         Commands::Config { config, command } => {
             let project_root = resolve_data_dir(None);
-            let mut config = Config::resolve(None, None, &[], &project_root, config.as_deref());
+            let mut config = Config::resolve(None, None, &[], &project_root, &project_root, config.as_deref());
             config.db_path = git::store_path(&config.project_root, false);
             if let Err(e) = commands::config::run(&config, command) {
                 eprintln!("[gaffer] Error: {:#}", e);
